@@ -1,0 +1,21 @@
+# loopguard-hook（官方拦截器样板）
+
+`manifest.id = loopguard`，类型为 `hook`。在归一化事件流中检测思考链重复与空转，命中后返回 `reasoning_loop` 错误；终止事件由 core 统一发出，不伪造成功结束。core 为每次对话按需拉起独立进程，插件只通过 stdio 的 `hook.stream` 双向流通信；**不依赖**任何渠道插件。
+
+## 获取与构建
+
+**本插件源码与 gateway、core、custom-api-ext 同属[主项目仓库](https://github.com/wild-work3/wild-work3)的一个 Go module**，不是单独的插件仓。克隆主项目后，在 module 根目录运行：
+
+```bash
+bash build.sh                          # 构建主仓四个可执行文件，插件产物在 dist/loopguard-hook[.exe]
+go build -o dist/loopguard-hook.exe ./loopguard-hook   # Windows 上只构建本插件
+```
+
+只构建本插件无需检出其他独立插件仓。`--zip` 打包由主仓 `build.sh` 完成；运行时 core 使用一次性 `call --data <dir>` 进程，`stdio` 仅用于调试。可通过 `dist/loopguard-hook.exe --help` 查看全部命令与开关，`guard --help` 查看离线判定用法；离线守卫检测不需要真实上游请求。
+
+## 相关仓库
+
+- [主程序 wild-work3](https://github.com/wild-work3/wild-work3)：本插件的源码仓，含 gateway/core 与构建脚本。
+- [协议契约 ww3-protocol](https://github.com/wild-work3/ww3-protocol)：[拦截器流契约](https://github.com/wild-work3/ww3-protocol/blob/main/docs/HOOK_PROTOCOL.md)、[插件接口](https://github.com/wild-work3/ww3-protocol/blob/main/docs/PLUGIN_PROTOCOL.md)、[CLI 契约](https://github.com/wild-work3/ww3-protocol/blob/main/docs/PLUGIN_CLI.md)。构建本插件不依赖此仓的 Go module。
+- [插件市场 ww3-ext-registry](https://github.com/wild-work3/ww3-ext-registry)：插件注册文件；手动安装亦可使用。
+- [契约验证工具 ww3-conformance](https://github.com/wild-work3/ww3-conformance)：独立自检 CLI；可用 `examples/loopguard.json` 描述文件检查 hook 契约，构建本插件不依赖它。
