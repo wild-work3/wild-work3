@@ -65,8 +65,14 @@ function infoBox(title, html) {
 const fmt = {
   num: (n) => (n == null ? '—' : Number(n).toLocaleString('zh-CN')),
   int: (n) => (n == null ? '—' : Math.round(n).toLocaleString('zh-CN')),
+  // 费率表的单价（¥/k tokens）保留货币符号；积分（credits）一律不用 ¥，避免误导（见 creditText）
   yuan: (n) => (n == null ? '—' : '¥ ' + Number(n).toFixed(1)),
 };
+// 积分文案（旧版 creditsText 同口径）：不带 ¥，直接数字 +「可用积分」；token 计量渠道标注 tokens。
+function creditText(a) {
+  if (a.unit === 'token') return `<span class="credit-num">${fmt.int(a.credits)}</span><span class="credit-unit">tokens</span>`;
+  return `<span class="credit-num">${fmt.num(a.credits)}</span><span class="credit-unit">可用积分</span>`;
+}
 
 // esc 转义 HTML 文本（插件/上游下发的内容一律经它才拼进 innerHTML）。
 function esc(s) {
@@ -74,10 +80,155 @@ function esc(s) {
     ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+// ---------- 统一单色线性图标（feather 风格，currentColor 描边） ----------
+// 全站图标只用这一套 SVG，不用 emoji，避免多种图标风格混用。
+const SVG_PATHS = {
+  plug: '<path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/>',
+  shield: '<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>',
+  cpu: '<rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><line x1="9" y1="1" x2="9" y2="4"/><line x1="15" y1="1" x2="15" y2="4"/><line x1="9" y1="20" x2="9" y2="23"/><line x1="15" y1="20" x2="15" y2="23"/><line x1="20" y1="9" x2="23" y2="9"/><line x1="20" y1="14" x2="23" y2="14"/><line x1="1" y1="9" x2="4" y2="9"/><line x1="1" y1="14" x2="4" y2="14"/>',
+  warn: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+  external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
+  image: '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/>',
+  brain: '<path d="M9.5 2A2.5 2.5 0 0 1 12 4.5v15a2.5 2.5 0 0 1-4.96.44 2.5 2.5 0 0 1-2.96-3.08 3 3 0 0 1-.34-5.58 2.5 2.5 0 0 1 1.32-4.24 2.5 2.5 0 0 1 4.44-1.04z"/><path d="M14.5 2A2.5 2.5 0 0 0 12 4.5v15a2.5 2.5 0 0 0 4.96.44 2.5 2.5 0 0 0 2.96-3.08 3 3 0 0 0 .34-5.58 2.5 2.5 0 0 0-1.32-4.24 2.5 2.5 0 0 0-4.44-1.04z"/>',
+  wrench: '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
+};
+function svgIcon(name, size = 16) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG_PATHS[name] || ''}</svg>`;
+}
+
+// ---------- 折线图（echarts，暂引 CDN；后续再优化体积）--------------
+// makeChart 懒建 echarts 实例（旧版同款）；CDN 不可达时在容器里显示提示并返回 null。
+let usageChart = null;   // 用量页：折线+饼图复合图（单 canvas，共用图例）
+let creditChart = null;  // 积分消耗折线图（echarts 实例）
+function makeChart(box, existing) {
+  if (typeof echarts === "undefined") {
+    box.textContent = "图表库加载失败（CDN 不可达），表格不受影响";
+    return null;
+  }
+  return existing || echarts.init(box);
+}
+// lineOpts 生成 echarts option：多线 + 平滑 + 空值断点 + 悬浮 tooltip（旧版 renderUsageChart 同口径）。
+// data: {labels:[...], series:[{name,color,values:[v|null]}]}
+function lineOpts(data) {
+  const labels = data.labels || [];
+  const series = (data.series || []).map((s) => ({
+    name: s.name, type: "line", smooth: true,
+    itemStyle: { color: s.color }, lineStyle: { color: s.color },
+    connectNulls: false,
+    data: labels.map((d, i) => s.values[i] == null ? null : s.values[i]),
+  }));
+  return {
+    // 无值时刻不弹悬浮（避免空白刷屏）；有数据时按该时刻从大到小排序（主力在前）
+    tooltip: {
+      trigger: "axis",
+      formatter: (params) => {
+        const list = params.filter((p) => p.value != null && p.value > 0).sort((a, b) => b.value - a.value);
+        if (!list.length) return "";
+        const head = `<div style="font-weight:600;margin-bottom:4px">${esc(params[0].axisValue)}</div>`;
+        return head + list.map((p) => `<div>${p.marker}${esc(p.seriesName)}：${fmtTokensFull(p.value)}</div>`).join("");
+      },
+    },
+    legend: { type: "scroll", data: series.map((s) => s.name) },
+    grid: { left: 8, right: 20, top: 36, bottom: 28, containLabel: true },
+    xAxis: { type: "category", data: labels },
+    yAxis: { type: "value", axisLabel: { formatter: (v) => fmtCompact(v) } },
+    series,
+  };
+}
+// fmtCompact 紧凑数字（Y 轴刻度）：1234567 → 1.23M，123456 → 123K，1234 → 1.2K
+function fmtCompact(v) {
+  if (v == null) return '—';
+  if (v >= 1000000) return (v / 1000000).toFixed(2).replace(/.?0+$/, '') + 'M';
+  if (v >= 1000) return (v / 1000).toFixed(1).replace(/.?0+$/, '') + 'K';
+  return String(Math.round(v));
+}
+// fmtTokensFull 完整 token 数（tooltip 用）：1234567 → 1,234,567
+function fmtTokensFull(v) {
+  return Number(v == null ? 0 : v).toLocaleString('zh-CN');
+}
+// shortUid 账号标识缩短（旧版 shortUid 同口径）：去渠道前缀与 @渠道 后缀，长则截断
+function shortUid(uid) {
+  let s = String(uid || '');
+  const at = s.indexOf('@');
+  if (at > 0) s = s.slice(0, at);
+  if (s.length > 18) s = s.slice(0, 16) + '…';
+  return s;
+}
+// usageChartsOption 折线+饼图复合 option：折线占左侧约 66%，饼图居右约 30%，共用图例。
+// lineSeries: [{name,color,values}]；pieData: [{name,value,itemStyle}]。
+function usageChartsOption(labels, lineSeries, pieData) {
+  const opt = lineOpts({ labels, series: lineSeries });
+  opt.grid.right = '32%'; // 给右侧饼图让位
+  opt.series = opt.series.concat([{
+    name: '渠道占比', type: 'pie',
+    center: ['81%', '58%'], radius: '72%',
+    data: pieData,
+    label: { formatter: '{d}%' }, // 只标百分比，避免渠道名挢
+    tooltip: { trigger: 'item' }, // 饼图用 item 触发（axis 对饼不生效）
+  }]);
+  // 混合 tooltip：折线（axis 数组）与饼图（item 单对象）共用一个 formatter
+  opt.tooltip.formatter = (params) => {
+    const arr = Array.isArray(params) ? params : [params];
+    const list = arr.filter((p) => p.value != null && p.value > 0).sort((a, b) => (b.value || 0) - (a.value || 0));
+    if (!list.length) return '';
+    const head = `<div style="font-weight:600;margin-bottom:4px">${esc(list[0].axisValue || list[0].name)}</div>`;
+    return head + list.map((p) => {
+      const isPie = p.seriesName === '渠道占比';
+      const name = isPie ? p.name : p.seriesName;
+      const pct = isPie && p.percent != null ? `（${p.percent}%）` : '';
+      return `<div>${p.marker}${esc(name)}：${fmtTokensFull(p.value)}${pct}</div>`;
+    }).join('');
+  };
+  return opt;
+}
+// renderCreditChart 积分消耗折线图（旧版 renderCreditChart 同口径）：按时段聚合各账号 spend，
+// 只画消耗总量前 10 的账号；单日窗口按小时分桶，多日按天。数据来自 /core/credits 原始条目。
+function renderCreditChart(rows) {
+  const box = $$('#creditChart');
+  creditChart = makeChart(box, creditChart);
+  if (!creditChart) return;
+  const single = state.days === 1; // 今日/昨日按小时分桶（旧版 usageAxisKeys 口径）
+  const keyOf = (ts) => single ? (ts || '').slice(11, 13) + ':00' : (ts || '').slice(5, 10);
+  const keys = [];
+  if (single) { for (let h = 0; h < 24; h++) keys.push(String(h).padStart(2, '0') + ':00'); }
+  else { for (let i = state.offset + state.days - 1; i >= state.offset; i--) { const d = new Date(); d.setDate(d.getDate() - i); keys.push(`${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`); } }
+  const keySet = {}; keys.forEach((k) => (keySet[k] = true));
+  const byAcct = {}, totals = {}, nameCh = {};
+  for (const e of rows || []) {
+    if (e.kind !== 'spend') continue; // 只画消耗（不含入项/过期）
+    const k = keyOf(e.ts);
+    if (!keySet[k]) continue; // 窗口外不建桶
+    (byAcct[e.uid] ||= {})[k] = (byAcct[e.uid][k] || 0) + -e.amount;
+    totals[e.uid] = (totals[e.uid] || 0) + -e.amount;
+    nameCh[e.uid] = e.channel;
+  }
+  const top10 = Object.keys(totals).sort((a, b) => totals[b] - totals[a]).filter((uid) => totals[uid] > 0).slice(0, 10);
+  const PALETTE = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16', '#f97316', '#14b8a6'];
+  if (!top10.length) { box.innerHTML = '<div class="lc-empty">暂无积分消耗记录</div>'; creditChart.dispose(); creditChart = null; return; }
+  creditChart.setOption({
+    tooltip: { trigger: 'axis', valueFormatter: (v) => Number(v).toLocaleString('zh-CN') },
+    legend: { type: 'scroll', data: top10.map((uid) => shortUid(uid)) },
+    grid: { left: 8, right: 20, top: 36, bottom: 28, containLabel: true },
+    xAxis: { type: 'category', data: keys },
+    yAxis: { type: 'value' },
+    series: top10.map((uid, i) => ({
+      name: shortUid(uid), type: 'line', smooth: true,
+      itemStyle: { color: PALETTE[i % PALETTE.length] }, lineStyle: { color: PALETTE[i % PALETTE.length] },
+      connectNulls: false,
+      data: keys.map((k) => (byAcct[uid][k] > 0 ? byAcct[uid][k] : null)),
+    })),
+  }, true);
+  creditChart.resize();
+}
+// 渠道调色板：旧版 dev 同源（贴合各品牌官方色，色相环拉开距离）。
+// key = chClass() 短类名（渠道 ID 首段或 CH_CLASS 映射），按钮/头像/徽章/汇总条共用。
 const CH_COLORS = {
-  wb: '#FF7A45', wbai: '#5B8FF9', qoder: '#5B8FF9', qodercn: '#5B8FF9', qodercom: '#5B8FF9',
-  trae: '#00B5A5', traecode: '#00B5A5', minimax: '#9254DE',
-  custom: '#52C41A', hook: '#FAAD14', lm: '#FAAD14',
+  wb: '#2563eb', wbai: '#0f766e', trae: '#047857', traecode: '#0284c7',
+  qoder: '#db2777', qodercn: '#c026d3', qodercom: '#7e22ce', qwenwork: '#4f46e5',
+  glm: '#1e3a8a', monkeycode: '#4d7c0f', raccoon: '#8e6bf2', loomy: '#b45309',
+  officeace: '#dc2626', oczen: '#475569', cline: '#15803d', custom: '#6366f1',
+  kilo: '#164e63', minimax: '#c2410c', lobsterai: '#e11d48', zcode: '#581c87',
+  gemini: '#88117c', codearts: '#991b1b', hook: '#FAAD14',
 };
 const CH_CLASS = { workbuddy: 'wb', workbuddyai: 'wbai', traework: 'trae', 'custom-api': 'custom' };
 function chClass(id) {
@@ -119,7 +270,7 @@ function providerColor(id) {
   return (_chColorCache[ck] = hex);
 }
 // 渠道展示名 / 自定义模型实例集 / 插件 config_schema，都在 loadChannelButtons() 里刷新。
-let state = { selectedChannel: 'all', days: 7, channelNames: {}, providerIds: [], pluginSchema: {} };
+let state = { selectedChannel: 'all', days: 7, offset: 0, channelNames: {}, providerIds: [], pluginSchema: {} };
 
 // isProvider：该渠道实例属于某个「实例由用户自建」的插件（实例 ID 就是模型命名空间前缀）。
 function isProvider(id) { return state.providerIds.includes(id); }
@@ -155,9 +306,21 @@ function switchTab(name) {
 }
 $$all('.mtab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.mtab)));
 
+// hash 路由：iframe 以 /core/ui/index.html#usage 打开时，进入对应 tab（父宿主拆分配置/业务页面用）。
+// 支持 #accounts / #usage / #stats / #models / #plugins / #settings。
+function routeFromHash() {
+  const h = (location.hash || '').replace('#', '');
+  if (h === 'settings') { $$('#btnSettings').click(); return; }
+  if (h && ['accounts', 'usage', 'stats', 'fees', 'plugins'].includes(h)) {
+    const name = h === 'fees' ? 'fees' : h;
+    switchTab(name);
+  }
+}
+window.addEventListener('hashchange', routeFromHash);
+
 // ---------- Tab: 账号管理 ----------
 let accounts = [];
-// 「显示不可用账号」开关（旧版 localStorage['acct-show-na']）：默认隐藏
+// 「显示异常账号」开关（旧版 localStorage['acct-show-na']）：默认隐藏
 // 冷却中 / 已停用 / 无额度的账号，避免一堆死号占满面板。
 const SHOW_NA_KEY = 'ww3.acct-show-na';
 let showNa = localStorage.getItem(SHOW_NA_KEY) === '1';
@@ -170,34 +333,36 @@ function chOrder(a, b) {
 
 function renderAccounts() {
   const list = $$('#acctList');
-  // 按渠道分组（与旧版一致）
   const byCh = {};
   accounts.forEach((a) => (byCh[a.channel] = byCh[a.channel] || []).push(a));
-  // 顶部信用汇总（始终统计全部账号，不受「显示不可用」影响）
+  // 渠道汇总 chips（旧版 cs-chip 同构）：渠道名 + 账号数 + 可用积分/token 合计；
+  // 点击按渠道筛选下方卡片，再次点击取消；筛选中在末尾出「全部」重置项。
   const cs = $$('#creditSummary');
   const entries = Object.entries(byCh).sort((a, b) => chOrder(a[0], b[0]));
   if (entries.length === 0) { cs.classList.add('hidden'); }
   else {
     cs.classList.remove('hidden');
-    cs.innerHTML = '';
-    entries.forEach(([ch, accts]) => {
-      const creditSum = accts.reduce((s, a) => s + (a.credits || 0), 0);
-      const tokenSum = accts.filter((a) => a.unit === 'token').length;
-      cs.insertAdjacentHTML('beforeend',
-        `<span class="cs-item"><b style="color:${chColor(ch)}">${esc(chName(ch))}</b><span class="cs-v">${fmt.yuan(creditSum)}</span></span>`);
-      if (tokenSum > 0) cs.insertAdjacentHTML('beforeend',
-        `<span class="cs-item">token 渠道 ${tokenSum} 个</span>`);
-    });
+    cs.innerHTML = `<span class="cs-title">积分汇总</span>` + entries.map(([ch, accts]) => {
+      const creditSum = accts.filter((a) => a.unit !== 'token').reduce((s, a) => s + (a.credits || 0), 0);
+      const tokenSum = accts.filter((a) => a.unit === 'token').reduce((s, a) => s + (a.credits || 0), 0);
+      let body = '';
+      if (accts.some((a) => a.unit !== 'token')) body += `<span class="cs-num">${fmt.num(creditSum)}</span><span class="cs-n">积分</span>`;
+      if (accts.some((a) => a.unit === 'token')) body += `<span class="cs-num">${fmt.num(tokenSum)}</span><span class="cs-tok" title="本渠道额度以 token 计量，不计入积分合计">tokens</span>`;
+      const on = acctFilter === ch ? ' on' : '';
+      return `<span class="cs-chip clickable${on}" data-wg="${esc(ch)}" role="button" tabindex="0" title="点击筛选该渠道账号，再次点击取消">`
+        + `<b style="color:${chColor(ch)}">${esc(chName(ch))}</b><span class="cs-n">${accts.length}号</span>${body}</span>`;
+    }).join('')
+      + (acctFilter ? `<span class="cs-chip clickable cs-all" data-wg="" role="button" tabindex="0" title="显示全部账号"><span class="cs-n">全部</span></span>` : '');
   }
-  // 「不可用」判定：冷却中 / 已停用 / 额度耗尽（与后端 unusable 语义一致）
+  // 「异常账号」判定：冷却中 / 已停用 / 额度耗尽（与后端 unusable 语义一致）
   const unusable = (a) => !!(a.cooling || a.disabled || a.unusable);
   const hidden = showNa ? 0 : accounts.filter(unusable).length;
-  const vis = accounts.filter((a) => showNa || !unusable(a));
+  const vis = accounts.filter((a) => (showNa || !unusable(a)) && (!acctFilter || a.channel === acctFilter));
   if (vis.length === 0) {
     $$('#acctEmpty').classList.remove('hidden');
     $$('#acctEmpty').textContent = hidden > 0
-      ? `已隐藏 ${hidden} 个不可用账号（勾选「显示不可用账号」查看）`
-      : '还没有账号，点击上方渠道按钮添加';
+      ? `已隐藏 ${hidden} 个异常账号（勾选「显示异常账号」查看）`
+      : (acctFilter ? '该渠道暂无可显示账号' : '还没有账号，点击上方渠道按钮添加');
     list.innerHTML = '';
     return;
   }
@@ -209,31 +374,43 @@ function renderAccounts() {
     .map(([ch, accts]) => `<div class="ch-group"><b>${esc(chName(ch))}</b><span>${accts.length} 个账号</span></div>` +
       accts.map(accountCard).join('')).join('');
 }
+// acctFilter 账号筛选状态（旧版同名）：null = 全部；否则为渠道 ID。汇总条 chip 点击筛选。
+let acctFilter = null;
+$$('#creditSummary').addEventListener('click', (e) => {
+  const chip = e.target.closest('.cs-chip.clickable');
+  if (!chip) return;
+  const wg = chip.dataset.wg || null;
+  acctFilter = acctFilter === wg ? null : wg; // 再次点击同一 chip 取消筛选
+  renderAccounts();
+});
 
 function accountCard(a) {
   const badges = [];
-  if (a.stale) badges.push('<span class="tooltip-badge warn">登录态</span>');
-  if (a.cooling) badges.push(`<span class="tooltip-badge danger">冷却至 ${a.until || ''}</span>`);
-  if (a.disabled) badges.push('<span class="tooltip-badge">已停用</span>');
+  if (a.stale) badges.push('<span class="tooltip-badge warn" title="登录态待刷新（待刷新账号余额不当真）">待刷新</span>');
+  if (a.cooling) badges.push(`<span class="tooltip-badge danger" title="冷却中：选号会跳过该账号">冷却至 ${a.until || ''}</span>`);
+  if (a.disabled) badges.push('<span class="tooltip-badge" title="已停用：选号会跳过">已停用</span>');
   if (a.expiring > 0) badges.push(`<span class="tooltip-badge">将到期</span>`);
-  const unit = a.unit === 'token' ? 'token' : '¥';
-  const creditCls = a.unit === 'token' ? 'token-unit' : '';
+  const expiring = a.expiring > 0 ? ` <span class="credit-expiring">(临期${a.unit === 'token' ? fmt.int(a.expiring) : fmt.num(a.expiring)})</span>` : '';
+  // 图标操作（旧版 icon-op 同构）：刷新 ↻ / 签到 ✓ / 停用 ⏸（启用 ▶）/ 删除 ✕；
+  // 明细不再单独按钮：点积分数字看额度明细（旧版点余额看明细同交互）。
+  const ops = `
+      <span class="acct-ops">
+        <span class="icon-op" title="刷新积分" data-acc="${esc(a.uid)}" data-act="refresh">↻</span>
+        <span class="icon-op" title="签到" data-acc="${esc(a.uid)}" data-act="checkin">✓</span>
+        <span class="icon-op ${a.disabled ? '' : 'warn'}" title="${a.disabled ? '启用' : '停用'}" data-acc="${esc(a.uid)}" data-act="disable">${a.disabled ? '▶' : '⏸'}</span>
+        <span class="icon-op danger" title="删除账号（凭据文件与统计保留）" data-acc="${esc(a.uid)}" data-act="remove">✕</span>
+      </span>`;
   return `
-    <div class="acct-card">
+    <div class="acct-card${a.disabled ? ' disabled' : ''}${a.cooling ? ' cooling' : ''}">
       <div class="acct-head">${avatar(a.channel, a.nickname)}
-        <span class="nick" title="点击修改显示名" data-rename="${a.uid}" data-name="${(a.nickname || '').replace(/"/g, '&quot;')}">${a.nickname}</span>
-        <span class="tooltip-badge">${a.channel}</span>
+        <span class="nick" title="点击修改显示名" data-rename="${esc(a.uid)}" data-name="${(a.nickname || '').replace(/"/g, '&quot;')}">${esc(a.nickname || '')}</span>
+        <span class="tooltip-badge">${esc(a.channel)}</span>
+        ${ops}
       </div>
-      <div class="credits ${creditCls}">${unit} ${fmt.int(a.credits)}</div>
+      <div class="credits clickable" data-acc="${esc(a.uid)}" data-act="detail" title="点击查看额度明细">${creditText(a)}${expiring}</div>
       <div class="acct-sub">
-        <span>到期额度 ${fmt.yuan(a.expiring)}</span>
+        <span>到期额度 ${a.expiring > 0 ? fmt.num(a.expiring) + (a.unit === 'token' ? ' tokens' : ' 积分') : '—'}</span>
         ${badges.join('')}
-      </div>
-      <div class="acct-actions">
-        <button class="btn small" data-acc="${a.uid}" data-act="refresh">刷新</button>
-        <button class="btn small" data-acc="${a.uid}" data-act="checkin">签到</button>
-        <button class="btn small" data-acc="${a.uid}" data-act="detail">明细</button>
-        <button class="btn small ${a.disabled ? '' : 'danger'}" data-acc="${a.uid}" data-act="disable">${a.disabled ? '启用' : '停用'}</button>
       </div>
     </div>`;
 }
@@ -251,6 +428,7 @@ $$('#acctList').addEventListener('click', async (e) => {
     checkin: '/core/accounts/' + acc + '/checkin',
     disable: '/core/accounts/' + acc + '/disable',
     detail: '/core/accounts/' + acc + '/resource_detail',
+    remove: '/core/accounts/' + acc + '/remove',
   };
   try {
     if (act === 'detail') {
@@ -258,8 +436,9 @@ $$('#acctList').addEventListener('click', async (e) => {
       showDetail(items);
       return;
     }
-    if (act === 'disable' && !await confirmBox('停用账号', `确定要切换该账号的启用状态吗？<br><span class="ov-note">${btn.textContent.trim()}</span>`)) return;
-    const r = await api(map[act]);
+    if (act === 'disable' && !await confirmBox('停用账号', '确定要切换该账号的启用状态吗？')) return;
+    if (act === 'remove' && !await confirmBox('删除账号', '确定要从面板移除该账号吗？<br><span class="ov-note">凭据文件与统计保留，重新同步凭据可恢复</span>')) return;
+    const r = await api(map[act], act === 'remove' ? { method: 'POST' } : undefined);
     toast(r.message || '成功', 'ok');
     loadAccounts();
   } catch (err) { toast('失败：' + err.message, 'err'); }
@@ -280,14 +459,8 @@ $$('#btnCheckinAll').addEventListener('click', async () => {
     toast(r.message || '全部签到完成', 'ok'); loadAccounts();
   } catch (err) { toast('失败：' + err.message, 'err'); }
 });
-// 导入本机既有凭据（旧版 import_local）：core 遍历启用渠道，从插件私有目录读取凭据事实入库。
-$$('#btnImportLocal').addEventListener('click', async () => {
-  try {
-    const r = await api('/core/accounts/sync', { method: 'POST' });
-    toast(`已导入 ${r.imported || 0} 个账号`, 'ok'); loadAccounts();
-  } catch (err) { toast('失败：' + err.message, 'err'); }
-});
-// 「显示不可用账号」开关（旧版 localStorage['acct-show-na']）：只影响渲染，不重新拉数据
+// 「显示异常账号」开关（旧版 localStorage['acct-show-na']）：只影响渲染，不重新拉数据。
+// 异常账号 = 冷却中 / 已停用 / 额度耗尽的账号（选号会跳过的那些），默认隐藏。
 const showNaBox = $$('#acctShowNa');
 if (showNaBox) {
   showNaBox.checked = showNa;
@@ -331,7 +504,7 @@ $$('#btnRenameSave').addEventListener('click', async () => {
 
 function showDetail(items) {
   const rows = items.map((i) => {
-    const remain = i.unit === 'token' ? fmt.int(i.remain) + ' token' : fmt.yuan(i.remain);
+    const remain = i.unit === 'token' ? fmt.int(i.remain) + ' token' : fmt.num(i.remain) + ' 积分';
     return `<tr><td>${i.name}</td><td>${remain}</td><td>${i.info_only ? '仅展示' : '可用'}</td><td>${i.expire_at || '—'}</td></tr>`;
   }).join('');
   const box = $$('#detailOverlay') || createDetailOverlay();
@@ -361,12 +534,14 @@ async function loadChannelButtons() {
   state.channelNames = Object.fromEntries(chans.map((c) => [c.channel_id, c.display_name || c.channel_id]));
   state.pluginSchema = Object.fromEntries((plugs || []).map((p) => [p.plugin_id, p.config_schema || null]));
   channelButtons = chans.filter((c) => !multi.has(c.plugin_id) && c.enabled);
-  const btns = channelButtons.slice().sort((a, b) => chOrder(a.channel_id, b.channel_id)).map((c) =>
-    `<button class="btn primary alt ${chClass(c.channel_id)}" data-add-channel="${esc(c.channel_id)}" title="${esc(c.display_name || c.channel_id)}">＋ ${esc(c.display_name || c.channel_id)}</button>`);
+  const btns = channelButtons.slice().sort((a, b) => chOrder(a.channel_id, b.channel_id)).map((c) => {
+    const color = chColor(c.channel_id);
+    return `<button class="btn primary alt" style="background:${color};border-color:${color}" data-add-channel="${esc(c.channel_id)}" title="${esc(c.display_name || c.channel_id)}">＋ ${esc(c.display_name || c.channel_id)}</button>`;
+  });
   // 旧版把「自定义模型」钉在最末：一个插件一个入口，点开是 Provider 列表
   btns.push(...providerPlugins.map((p) =>
-    `<button class="btn primary alt custom" data-provider-panel="${esc(p.plugin_id)}" title="${esc(p.description || p.plugin_id)}">＋ ${esc(p.name || p.plugin_id)}</button>`));
-  $$('#accountAddButtons').innerHTML = btns.join('') || '<span class="ov-note">尚未安装渠道插件，请前往「插件与更新」</span>';
+    `<button class="btn primary alt" style="background:${CH_COLORS.custom};border-color:${CH_COLORS.custom}" data-provider-panel="${esc(p.plugin_id)}" title="${esc(p.description || p.plugin_id)}">＋ ${esc(p.name || p.plugin_id)}</button>`));
+  $$('#accountAddButtons').innerHTML = btns.join('') || '<span class="ov-note">尚未安装渠道插件，请前往「插件管理」</span>';
 }
 $$('#accountAddButtons').addEventListener('click', async (e) => {
   const entry = e.target.closest('[data-provider-panel]');
@@ -618,49 +793,104 @@ $$('#cwNext').addEventListener('click', async () => {
   finally { $$('#cwNext').disabled = false; }
 });
 
-// ---------- Tab: 用量 ----------
+// ---------- Tab: 用量流水 ----------
 async function loadUsage() {
-  const u = await api('/core/usage?days=' + state.days);
+  const u = await api('/core/usage?days=' + state.days + '&offset=' + (state.offset || 0));
   $$('#ucTokens').textContent = fmt.int(u.tokens);
   $$('#ucReqs').textContent = fmt.int(u.requests);
-  $$('#ucSpend').textContent = fmt.yuan(u.spend);
-  $$('#ucEarn').textContent = fmt.yuan(u.earn);
+  $$('#ucSpend').textContent = fmt.num(u.spend);
+  $$('#ucEarn').textContent = fmt.num(u.earn);
   $$('#ucCache').textContent = u.cache_ratio == null ? '—' : (u.cache_ratio * 100).toFixed(0) + '%';
-  // 渠道分布条形
-  const chart = $$('#usageChart');
-  const max = Math.max(...u.by_channel.map((x) => x.tokens));
-  chart.innerHTML = `<div class="bar-chart">${u.by_channel.map((c) => `
-      <div class="bar-col"><div class="bar" style="height:${(c.tokens / max * 100).toFixed(1)}%"></div><div class="bar-label">${c.name}</div><div class="bar-label">${fmt.int(c.tokens)}</div></div>`).join('')}</div>`;
+  // 渠道分布不再单独柱状：合并进下方复合图（折线 66% + 饼图 30%，单 canvas 共用图例）
+  const bd = u.by_day || [];
+  const labels = bd.map((d) => d.day);
+  // 构造 name→id 映射供取色（by_channel 卡片里有 channel id 与 name）
+  const idOf = {};
+  (u.by_channel || []).forEach((c) => { idOf[c.name || c.channel] = c.channel; });
+  const hasSeries = (u.by_channel || [])
+    .map((c) => (c.name || c.channel))
+    .filter((nm) => bd.some((d) => (d.by_channel && d.by_channel[nm]) > 0));
+  const lc = $$('#usageCharts');
+  usageChart = makeChart(lc, usageChart);
+  if (usageChart) {
+    if (!bd.length || !hasSeries.length) {
+      lc.innerHTML = '<div class="lc-empty">暂无数据（流水自本功能上线后开始记录）</div>';
+      usageChart.dispose(); usageChart = null;
+    } else {
+      const lineSeries = hasSeries.map((nm) => ({
+        name: nm, color: chColor(idOf[nm] || nm),
+        values: bd.map((d) => { const v = d.by_channel && d.by_channel[nm]; return v > 0 ? v : null; }),
+      }));
+      // 饼图：窗口内各渠道 token 占比（旧版渠道分布的替代，且更直观）
+      const pieData = (u.by_channel || []).filter((c) => c.tokens > 0).map((c) => ({
+        name: c.name || c.channel, value: c.tokens, itemStyle: { color: chColor(c.channel) },
+      }));
+      usageChart.setOption(usageChartsOption(labels, lineSeries, pieData), true);
+      usageChart.resize();
+    }
+  }
   const list = $$('#usageList');
   list.innerHTML = `<div class="fee-card"><table class="fee-table"><tr><th>渠道</th><th>Token</th><th>消耗</th></tr>
-    ${u.by_channel.map((c) => `<tr><td>${c.name}</td><td>${fmt.int(c.tokens)}</td><td>${fmt.yuan(c.spend)}</td></tr>`).join('')}</table></div>`;
-  // 模型榜（后端 /core/usage 的 by_model，按 token 降序前 20）
+    ${u.by_channel.map((c) => `<tr><td>${c.name}</td><td>${fmt.int(c.tokens)}</td><td>${c.spend == null ? '—' : fmt.num(c.spend) + ' 积分'}</td></tr>`).join('')}</table></div>`;
+  // 模型榜（旧版模型表同构：模型/渠道/请求/Token/日均/缓存；速度列需性能引擎，ww3 暂无 → 不列）
   const bm = u.by_model || [];
+  const winDays = Math.max(1, state.days);
   $$('#usageModels').innerHTML = bm.length ? `<div class="fee-card"><h4>模型用量排行</h4>
-    <table class="fee-table"><tr><th>模型</th><th>渠道</th><th>请求</th><th>Token</th></tr>
-    ${bm.map((m) => `<tr><td>${m.model}</td><td>${chName(m.channel)}</td><td>${fmt.int(m.requests)}</td><td>${fmt.int(m.tokens)}</td></tr>`).join('')}</table></div>` : '';
+    <table class="fee-table"><tr><th>模型</th><th>渠道</th><th>请求</th><th>Token</th><th title="窗口内日均（Token 总量 ÷ 天数）">日均</th><th title="缓存命中 ÷ 该模型「上报了缓存维度」的请求 prompt 合计；上游不提供该维度时显示「—」">缓存</th></tr>
+    ${bm.map((m) => {
+    const daily = Math.round((m.tokens || 0) / winDays);
+    const cache = m.cache_prompt > 0 ? ((m.cached_tokens / m.cache_prompt) * 100).toFixed(0) + '%' : '—';
+    return `<tr><td>${m.model}</td><td>${chName(m.channel)}</td><td>${fmt.int(m.requests)}</td><td>${fmt.int(m.tokens)}</td><td>${fmt.int(daily)}</td><td>${cache}</td></tr>`;
+  }).join('')}</table></div>` : '';
   loadCredits();
 }
 
 // 积分流水（后端 /core/credits，已倒序：新的在前）
 const CREDIT_KIND = { earn: ['入账', 'ok'], spend: ['消耗', 'warn'], expire: ['过期', 'danger'] };
+// 积分流水分页（旧版 RECENT_PAGE_SIZE 同款）：列表可能很长，分页展示
+let creditRows = [], creditPage = 0;
+const CREDIT_PAGE_SIZE = 20;
 async function loadCredits() {
-  const rows = await api('/core/credits?days=' + state.days);
-  const box = $$('#subCredits');
-  if (!rows.length) { box.innerHTML = '<div class="fee-card"><div class="ucard-label">暂无积分流水</div></div>'; return; }
-  box.innerHTML = `<div class="fee-card"><table class="fee-table"><tr><th>时间</th><th>账号</th><th>渠道</th><th>类型</th><th>变动</th><th>余额</th><th>备注</th></tr>
-    ${rows.map((c) => {
+  creditRows = await api('/core/credits?days=' + state.days + '&offset=' + (state.offset || 0));
+  creditPage = 0;
+  renderCreditChart(creditRows);
+  renderCreditPage();
+}
+function renderCreditPage() {
+  const box = $$('#creditList');
+  const rows = creditRows;
+  const total = Math.max(1, Math.ceil(rows.length / CREDIT_PAGE_SIZE));
+  if (creditPage >= total) creditPage = total - 1;
+  const slice = rows.slice(creditPage * CREDIT_PAGE_SIZE, (creditPage + 1) * CREDIT_PAGE_SIZE);
+  box.innerHTML = slice.length ? `<div class="fee-card"><table class="fee-table"><tr><th>时间</th><th>账号</th><th>渠道</th><th>类型</th><th>变动</th><th>余额</th><th>备注</th></tr>
+    ${slice.map((c) => {
     const [label, cls] = CREDIT_KIND[c.kind] || [c.kind || '—', ''];
     const sign = c.amount > 0 ? '+' : '';
-    return `<tr><td>${(c.ts || '').replace('T', ' ').slice(0, 16)}</td><td>${c.uid}</td><td>${chName(c.channel)}</td>` +
+    return `<tr><td>${(c.ts || '').replace('T', ' ').slice(0, 16)}</td><td title="${esc(c.uid)}">${esc(shortUid(c.uid))}</td><td>${chName(c.channel)}</td>` +
       `<td><span class="chip ${cls}">${label}</span></td><td>${sign}${Number(c.amount).toFixed(1)}</td>` +
-      `<td>${c.after == null ? '—' : Number(c.after).toFixed(1)}</td><td>${c.note || ''}</td></tr>`;
-  }).join('')}</table></div>`;
+      `<td>${c.after == null ? '—' : Number(c.after).toFixed(1)}</td><td>${esc(c.note || '')}</td></tr>`;
+  }).join('')}</table></div>` : '<div class="fee-card"><div class="ucard-label">暂无积分流水</div></div>';
+  $$('#pgInfo').textContent = `${rows.length ? creditPage + 1 : 0} / ${total}`;
+  $$('#pgPrev').disabled = creditPage <= 0;
+  $$('#pgNext').disabled = creditPage >= total - 1;
 }
+$$('#pgPrev').addEventListener('click', () => { if (creditPage > 0) { creditPage--; renderCreditPage(); } });
+$$('#pgNext').addEventListener('click', () => { creditPage++; renderCreditPage(); });
+// 子 tab：Token 用量 / 积分流水（旧版双 tab 同构）
+$$('#usageSubs').addEventListener('click', (e) => {
+  const b = e.target.closest('.subtab');
+  if (!b) return;
+  $$all('#usageSubs .subtab').forEach((x) => x.classList.toggle('active', x === b));
+  $$('#subToken').classList.toggle('hidden', b.dataset.usub !== 'token');
+  $$('#subCredits').classList.toggle('hidden', b.dataset.usub !== 'credits');
+  if (b.dataset.usub === 'credits') safe(loadCredits);
+  else if (usageChart) usageChart.resize();
+});
 $$('#usageRange').addEventListener('click', (e) => {
   if (!e.target.classList.contains('seg-btn')) return;
   $$all('#usageRange .seg-btn').forEach((b) => b.classList.toggle('active', b === e.target));
   state.days = +e.target.dataset.days;
+  state.offset = +(e.target.dataset.offset || 0); // 昨日 = days 1 + offset 1
   loadUsage();
 });
 $$('#btnRefreshUsage').addEventListener('click', loadUsage);
@@ -673,14 +903,13 @@ async function loadStats() {
     { l: '今日到期', v: fmt.int(s.accounts_expiring_today), c: 'warn' },
     { l: '登录态异常', v: fmt.int(s.accounts_stale), c: 'danger' },
     { l: '冷却中', v: fmt.int(s.accounts_cooling), c: 'warn' },
-    { l: '今日消耗', v: fmt.yuan(s.today_spend), c: 'warn' },
-    { l: '今日入账', v: fmt.yuan(s.today_earn), c: 'ok' },
+    { l: '今日消耗', v: fmt.num(s.today_spend), c: 'warn' },
+    { l: '今日入账', v: fmt.num(s.today_earn), c: 'ok' },
     { l: '今日轮换', v: fmt.int(s.rotations_today) },
   ];
   $$('#statsCards').innerHTML = cards.map((c) => `<div class="ucard"><div class="ucard-label">${c.l}</div><div class="ucard-value ${c.c || ''}">${c.v}</div></div>`).join('');
-  const max = Math.max(...s.daily.map((d) => d.tokens));
-  $$('#statsChart').innerHTML = `<div class="bar-chart">${s.daily.map((d) => `
-      <div class="bar-col"><div class="bar" style="height:${(d.tokens / max * 100).toFixed(1)}%"></div><div class="bar-label">${d.day}</div></div>`).join('')}</div>`;
+  // 近 7 天 token 曲线已删（与「用量流水」页的 Token 曲线重复，用户 W3-60 五轮要求）。
+  // 本页只保留旧版统计页的事实区块：卡片 / 渠道分布 / 模型消耗榜 / 降级 / 请求日志 / 失败 / 异常 / 提醒。
   // 渠道维度（今日）与异常账号清单（后端 /core/stats 的 channels / abnormal）
   const chs = s.channels || [];
   $$('#statsChannels').innerHTML = chs.length ? `<div class="fee-card"><h4>今日渠道分布</h4>
@@ -692,7 +921,7 @@ async function loadStats() {
     <table class="fee-table"><tr><th>时刻</th><th>原模型</th><th>实际模型</th><th>渠道</th></tr>
     ${fbs.map((f) => `<tr><td>${f.ts}</td><td>${esc(f.from)}</td><td>${esc(f.to)}</td><td>${esc(f.channel)}</td></tr>`).join('')}</table></div>` : '';
   const ab = s.abnormal || [];
-  $$('#statsAbnormal').innerHTML = ab.length ? `<div class="warnings"><div class="warn-title">⚠ 异常账号</div><ul>
+  $$('#statsAbnormal').innerHTML = ab.length ? `<div class="warnings"><div class="warn-title">${svgIcon('warn', 14)} 异常账号</div><ul>
     ${ab.map((a) => `<li>${a.nickname}（${a.channel}）：${a.reason}</li>`).join('')}</ul></div>` : '';
   // 今日模型消耗榜（旧版 stats.Models；只统计今日、按 token 降序）。
   // 数据来自 /core/stats 的 by_model（后端已按今日聚合），不额外发请求。
@@ -712,16 +941,14 @@ async function loadStats() {
   $$('#statsFails').innerHTML = (fl || []).length ? `<div class="fee-card"><h4>今日失败 <span class="chip warn">${fl.length}</span></h4>
     <table class="fee-table"><tr><th>时刻</th><th>模型</th><th>渠道</th><th>错误</th><th>摘要</th><th>耗时</th></tr>
     ${fl.map((x) => `<tr><td>${esc((x.ts || '').slice(11, 19))}</td><td>${esc(x.model)}</td><td>${esc(x.channel || '未路由')}</td><td><span style="color:var(--danger)">${esc(x.err_kind || '错误')}</span></td><td title="${esc(x.message || '')}">${esc((x.message || '').slice(0, 60))}</td><td>${x.time_ms ? x.time_ms + 'ms' : '—'}</td></tr>`).join('')}</table></div>` : '';
-  $$('#warnings').innerHTML = `<div class="warn-title">⚠ 提醒</div><ul>${s.warnings.map((w) => `<li>${w}</li>`).join('')}</ul>`;
+  $$('#warnings').innerHTML = `<div class="warn-title">${svgIcon('warn', 14)} 提醒</div><ul>${s.warnings.map((w) => `<li>${w}</li>`).join('')}</ul>`;
   const logs = await api('/core/logs');
   $$('#logView').textContent = logs.join('\n');
 }
 $$('#btnRefreshStats').addEventListener('click', () => safe(loadStats()));
 
 // ---------- Tab: 费率 ----------
-// effortCell 渲染思考档位（W3-32）。
-// 只在上游目录**显式声明**档位时才展示（efforts 非空），不自行编造；
-// can_disable_thinking=false 额外标注「不可关」（假关：关掉照样思考照样计费）。
+// effortCell 渲染思考档位（W3-32）——已并入 renderFeesTable 的 effortTag（旧版行内小标形态），保留备用。
 function effortCell(m) {
   const list = m.efforts || [];
   if (!list.length) return '<span style="color:var(--muted)">—</span>';
@@ -731,16 +958,136 @@ function effortCell(m) {
   return `<span class="chip" title="思考档位（上游目录声明）：${esc(list.join('·'))}${def}">${esc(list.join('·'))}</span>${noDis}`;
 }
 
+// ---------- Tab: 费率 ----------
+// 旧版形态重构：渠道 tab 行（含模型数与积分余额角标）+ 当前渠道模型表。
+// 数据源 /core/fees（{channel,name,models:[{id,input,output,context,efforts,…}]}）；
+// 余额角标来自 /core/channels 的 credit_sum（core 自己的对账事实，不再 spawn 插件）。
+let feesData = [], feesChans = [], feesActive = null;
+
 async function loadFees() {
-  const fees = await api('/core/fees');
-  $$('#feeList').innerHTML = fees.map((c) => `
-    <div class="fee-card" data-cc="${chClass(c.channel)}">
-      <h4>${avatar(c.channel, c.name)} ${c.name} <button class="btn small" data-fr="${c.channel}" data-fact="refresh">刷新</button></h4>
-      <table class="fee-table"><tr><th>模型</th><th>输入(¥/k)</th><th>输出(¥/k)</th><th>上下文</th><th>思考档位</th></tr>
-      ${c.models.map((m) => `<tr><td>${m.id}</td><td>${fmt.yuan(m.input)}</td><td>${fmt.yuan(m.output)}</td><td>${fmt.int(m.context)}</td><td>${effortCell(m)}</td></tr>`).join('')}
-    </table></div>`).join('');
+  // 先给「正在获取」提示再发请求：首次打开（无磁盘缓存）要现拉全渠道明细，可能要几十秒
+  $$('#feeTabs').innerHTML = '<div class="empty">正在获取各渠道模型明细…（首次拉取需要逐渠道调用上游，请稍候）</div>';
+  $$('#feeList').innerHTML = '';
+  const [fees, chans] = await Promise.all([api('/core/fees'), api('/core/channels')]);
+  feesData = fees || [];
+  // 渠道顺序与账号页一致：按显示名字节序（chOrder），自定义 Provider 实例垫底
+  feesData.sort((a, b) => chOrder(a.channel, b.channel));
+  feesChans = chans || [];
+  // 费率页可能先于账号页打开，这里同步刷新渠道名/Provider 集，保证 chOrder/chColor 可用
+  state.channelNames = Object.fromEntries(feesChans.map((c) => [c.channel_id, c.display_name || c.channel_id]));
+  if (!feesData.some((c) => c.channel === feesActive)) feesActive = feesData.length ? feesData[0].channel : null;
+  renderFeesTabs();
+  renderFeesTable();
+  await autoRefreshEmptyFee();
 }
+
+// 打开费率页 = 用户明确想看模型：当前渠道还没清单时自动补拉一次（每会话每渠道一次）。
+// 不在 core 启动时批量补刷（W3-42：models 刷新留给运行期 UI，避免无感打真实上游）。
+const feesAutoTried = new Set();
+async function autoRefreshEmptyFee() {
+  const active = feesData.find((x) => x.channel === feesActive);
+  if (!active || (active.models || []).length || feesAutoTried.has(active.channel)) return;
+  feesAutoTried.add(active.channel);
+  try {
+    await api('/core/channels/' + encodeURIComponent(active.channel) + '/models/refresh', { method: 'POST' });
+    toast('已自动拉取 ' + chName(active.channel) + ' 的模型清单', 'ok');
+  } catch (err) { toast('自动拉取模型失败：' + err.message, 'err'); }
+  safe(loadFees());
+}
+
+// feeBalance：渠道积分余额（credit_sum 是字符串口径；<=0 或缺失不显示角标）
+function feeBalance(ch) {
+  const c = feesChans.find((x) => x.channel_id === ch);
+  const v = c ? Number(c.credit_sum) : NaN;
+  return Number.isFinite(v) && v > 0 ? fmt.num(v) : '';
+}
+
+function renderFeesTabs() {
+  $$('#feeTabs').innerHTML = feesData.map((c) => {
+    const bal = feeBalance(c.channel);
+    return `<button class="fees-tab ${c.channel === feesActive ? 'active' : ''}" data-feech="${esc(c.channel)}">
+      <span class="fees-dot" style="color:${chColor(c.channel)}">●</span> ${esc(c.name)}
+      <span class="fees-tab-n">${(c.models || []).length}</span>
+      ${bal ? `<span class="fees-tab-bal" title="该渠道可用积分合计">${bal} 积分</span>` : ''}</button>`;
+  }).join('') || '<span class="ov-note">尚无渠道费率数据</span>';
+}
+
+function renderFeesTable() {
+  const c = feesData.find((x) => x.channel === feesActive);
+  if (!c) { $$('#feeList').innerHTML = '<div class="empty">没有可选渠道</div>'; return; }
+  const models = c.models || [];
+  // 倍率单元格（旧版 rateCell 同口径）：unknown / ✦Free / x2.00
+  const rateCell = (m) => {
+    if (!m.priced) return `<span class="rate-unknown" title="上游未返回，请在客户端自行确认">unknown</span>`;
+    if (m.free) return `<span class="rate-free" title="上游标注为免费（x0.00）">✦ Free</span>`;
+    return `<span class="rate-paid">x${Number(m.rate).toFixed(2)}</span>`;
+  };
+  // 上下文小标（旧版 ctxTag）：(1M)，实测/手填加 * 并在 tooltip 标注来源
+  const ctxTag = (m) => {
+    if (!m.context) return '';
+    return ` <span class="ctx-tag" title="上下文窗口：${fmtTokensCompact(m.context)} tokens（上游目录声明）">(${fmtTokensCompact(m.context)})</span>`;
+  };
+  // 思考档位小标（旧版 effortTag）：[low·high·max]（默认 x）
+  const effortTag = (m) => {
+    if (!m.efforts || !m.efforts.length) return '';
+    const d = m.default_effort ? `（默认 ${esc(m.default_effort)}）` : '';
+    return ` <span class="effort-tag" title="思考档位（上游目录声明）：客户端传 reasoning_effort 即可调档">[${esc(m.efforts.join('·'))}]</span>${d ? `<span class="effort-tag">${d}</span>` : ''}`;
+  };
+  // 能力图标（旧版 capIcons 的 emoji 换成统一 SVG）：图像/思考/工具
+  const capIcons = (m) => {
+    if (!m.capabilities) return '';
+    const caps = [];
+    if (m.capabilities.vision) caps.push(`<span class="cap-icon" title="支持图像输入（多模态视觉）">${svgIcon('image', 12)}</span>`);
+    if (m.capabilities.reasoning) caps.push(`<span class="cap-icon" title="支持思考/推理模式">${svgIcon('brain', 12)}</span>`);
+    if (m.capabilities.tools) caps.push(`<span class="cap-icon" title="支持工具调用">${svgIcon('wrench', 12)}</span>`);
+    return caps.length ? ` <span class="cap-icons">${caps.join('')}</span>` : '';
+  };
+  // 模型单元格（旧版 modelCellHtml 同构）：短名 + 各小标 + 促销标签，下方完整 ID 行
+  const modelCell = (m) => {
+    if (!m) return '';
+    const full = m.id;
+    const short = full.includes('/') ? full.slice(full.indexOf('/') + 1) : full;
+    const note = m.note ? ` <span class="rate-note"${m.color ? ` style="color:${esc(m.color)}"` : ''}>${esc(m.note)}</span>` : '';
+    const tip = [`模型：${full}`, m.context ? `上下文窗口：${fmtTokensCompact(m.context)} tokens` : '上下文窗口：未知']
+      .concat(m.max_tokens ? [`最大输出：${fmtTokensCompact(m.max_tokens)} tokens`] : []).join('\n');
+    const line = `<div class="mline"><code class="fee-model-copy" data-mid="${esc(full)}" title="${esc(tip)}\n点击复制：${esc(full)}">${esc(short)}</code>${ctxTag(m)}${effortTag(m)}${capIcons(m)}${note}</div>`;
+    const idRow = full !== short ? `<span class="full-id" data-mid="${esc(full)}" title="点击复制完整模型 ID：${esc(full)}">${esc(full)}</span>` : '';
+    return `<div class="mcell">${line}${idRow}</div>`;
+  };
+  const body = models.length ? `
+      <div class="fee-note">本表以各渠道实际可用模型列表为准；倍率为空的模型表示上游未返回定价（未知）。${c.fetched ? `明细上次更新：${esc(c.fetched)}` : ''}</div>
+      <table class="fee-table"><tr><th>模型</th><th>倍率</th><th>模型</th><th>倍率</th></tr>
+      ${models.reduce((rows, m, i) => { if (i % 2 === 0) rows.push([m]); else rows[rows.length - 1].push(m); return rows; }, [])
+        .map((pair) => `<tr><td>${modelCell(pair[0])}</td><td>${rateCell(pair[0])}</td>${pair[1] ? `<td>${modelCell(pair[1])}</td><td>${rateCell(pair[1])}</td>` : ''}</tr>`).join('')}
+      </table>
+      <div class="fee-note" style="margin-top:8px">本工具仅聚合转发，不参与定价；渠道费率以各上游官方页面为准。</div>`
+    : '<div class="empty">该渠道尚未拉到模型清单，点上方「刷新」按钮拉取。</div>';
+  $$('#feeList').innerHTML = `
+    <div class="fee-card">
+      <h4>${avatar(c.channel, c.name)} ${esc(c.name)}
+        <button class="btn small" data-fr="${esc(c.channel)}" data-fact="refresh">刷新</button></h4>
+      ${body}</div>`;
+}
+
+// 紧凑 token 数（旧版 fmtTokensCompact 同口径）：1000000 → 1M，180000 → 180K
+function fmtTokensCompact(n) {
+  if (n == null) return '—';
+  if (n >= 1000000) return (n % 1000000 === 0 ? n / 1000000 : (n / 1000000).toFixed(1)) + 'M';
+  if (n >= 1000) return Math.round(n / 1000) + 'K';
+  return String(n);
+}
+
+$$('#feeTabs').addEventListener('click', (e) => {
+  const t = e.target.closest('[data-feech]');
+  if (!t) return;
+  feesActive = t.dataset.feech;
+  renderFeesTabs();
+  renderFeesTable();
+});
 $$('#feeList').addEventListener('click', async (e) => {
+  // 点模型 ID 复制到剪贴板（旧版 fee-model-copy 同交互）
+  const code = e.target.closest('.fee-model-copy');
+  if (code) { try { await navigator.clipboard.writeText(code.textContent); toast('已复制 ' + code.textContent, 'ok'); } catch (_) { toast(code.textContent); } return; }
   const b = e.target.closest('[data-fact]');
   if (!b) return;
   const ch = b.dataset.fr;
@@ -813,7 +1160,6 @@ async function loadStore() {
   // v2（W3-48）：注册表是平铺多文件，一次 tarball 拉全，每个插件自带全部 versions[]，
   // 所以没有「指针详情/按需展开」这回事——首屏就是完整数据。
   const plugins = await api('/gw/plugins/store');
-  const kindLabel = { channel: '渠道', hook: 'Hook', main: '主程序' };
   const cat = plugins.length ? plugins[0] : null;
   let errs = [];
   try { errs = await api('/gw/plugins/store/errors'); } catch (_) { errs = []; }
@@ -824,23 +1170,7 @@ async function loadStore() {
       ${cat && cat.catalog_error ? `<span class="tooltip-badge warn" title="${cat.catalog_error}">清单拉取失败，显示上次快照</span>` : ''}
       ${errs.length ? `<span class="tooltip-badge danger" id="storeErrs" style="cursor:pointer">${errs.length} 个注册条目有问题</span>` : ''}</div>
     ${errs.length ? `<div class="exit" id="storeErrBox" style="display:none">${errs.map((e) => `<div class="bar-label">${e.file} · ${e.reason}</div>`).join('')}</div>` : ''}
-    <div class="exit" id="storeGrid">${plugins.map((p) => `
-      <div class="plugin-card">
-        <div class="pl-title">${avatar(p.plugin_id, p.name)} ${p.name}
-          <span class="pl-kind ${p.kind}">${kindLabel[p.kind] || p.kind}</span>
-          ${p.status && p.status !== 'verified' ? `<span class="tooltip-badge warn">${p.status === 'official' ? '官方' : '未验证'}</span>` : ''}
-          ${p.installable === false ? '<span class="tooltip-badge danger">无可安装版本</span>' : ''}
-          ${p.conformance && p.conformance.mode ? `<span class="tooltip-badge ${p.conformance.fail ? 'danger' : 'ok'}">准入 ${p.conformance.pass}/${p.conformance.pass + p.conformance.warn + p.conformance.fail}</span>` : ''}</div>
-        <div class="pl-desc">${p.description}</div>
-        <div class="pl-meta">${p.plugin_id} · ${p.version || '未安装'}${p.latest ? ' → ' + p.latest : ''}<br>${p.repo || p.source} · 作者 ${p.author}</div>
-        <div class="pl-actions">
-          ${p.installed
-            ? (p.latest && p.version !== p.latest ? `<button class="btn small primary" data-op="upgrade" data-pid="${p.plugin_id}">升级到 ${p.latest}</button>` : '<button class="btn small" disabled>已安装</button>')
-            : (p.installable === false ? '<button class="btn small" disabled>暂不可安装</button>'
-              : `<button class="btn small primary" data-op="install" data-pid="${p.plugin_id}">安装${p.latest ? ' ' + p.latest : ''}</button>`)}
-          ${(p.versions || []).length > 1 ? `<select class="ipt small" data-ver="${p.plugin_id}">${p.versions.map((v) => `<option value="${v.version}" ${v.version === p.latest ? 'selected' : ''}>${v.version}${v.os ? ' · ' + v.os + '/' + v.arch : ''}</option>`).join('')}</select>` : ''}
-        </div>
-      </div>`).join('')}</div>`;
+    <div id="storeGrid">${pluginGroupsHTML(plugins, storeCard)}</div>`;
   const eb = $$('#storeErrs');
   if (eb) eb.addEventListener('click', () => { const b = $$('#storeErrBox'); b.style.display = b.style.display === 'none' ? '' : 'none'; });
   $$('#storeSearch').addEventListener('input', (e) => {
@@ -850,6 +1180,86 @@ async function loadStore() {
     });
   });
 }
+
+// ---------- 插件分组渲染（W3-xx：渠道插件与拦截器分开两类展示） ----------
+// 官方内置插件永远排各自类别第一：custom-api（渠道）/ loopguard（拦截器）；其余按 plugin_id 字典序。
+const KIND_LABEL = { channel: '渠道', hook: '拦截器', main: '主程序' };
+function sortPlugins(list) {
+  const pin = (p) => (p.plugin_id === 'custom-api' || p.plugin_id === 'loopguard' ? 0 : 1);
+  return (list || []).slice().sort((a, b) => pin(a) - pin(b)
+    || (a.plugin_id < b.plugin_id ? -1 : a.plugin_id > b.plugin_id ? 1 : 0));
+}
+function pluginGroupsHTML(list, renderCard) {
+  const sorted = sortPlugins(list);
+  const chs = sorted.filter((p) => p.kind !== 'hook');
+  const hooks = sorted.filter((p) => p.kind === 'hook');
+  const block = (title, arr) => arr.length
+    ? `<div class="pl-group"><div class="pl-group-title">${title}<span class="pl-group-n">${arr.length}</span></div><div class="exit">${arr.map(renderCard).join('')}</div></div>`
+    : '';
+  return block('渠道插件', chs) + block('拦截器', hooks);
+}
+
+const KIND_ICON = { channel: 'plug', hook: 'shield', main: 'cpu' };
+
+function storeCard(p) {
+  storeById[p.plugin_id] = p; // 详情弹层直接读内存数据，不发新请求
+  const conf = p.conformance && p.conformance.mode;
+  return `
+      <div class="plugin-card">
+        <div class="pl-title">
+          <span class="pl-icon" title="${KIND_LABEL[p.kind] || p.kind}">${svgIcon(KIND_ICON[p.kind] || 'cpu', 15)}</span>
+          <span class="pl-name" title="${esc(p.name)}">${esc(p.name)}</span>
+          <span class="pl-kind ${p.kind}">${KIND_LABEL[p.kind] || p.kind}</span>
+          ${p.status && p.status !== 'verified' ? `<span class="tooltip-badge warn">${p.status === 'official' ? '官方' : '未验证'}</span>` : ''}
+          ${p.installable === false ? '<span class="tooltip-badge danger">无可安装版本</span>' : ''}
+          ${conf ? `<span class="tooltip-badge ${p.conformance.fail ? 'danger' : 'ok'}" title="契约验证：${p.conformance.mode} 模式，通过 ${p.conformance.pass} / 告警 ${p.conformance.warn || 0} / 失败 ${p.conformance.fail || 0}">验证 ${p.conformance.pass}/${p.conformance.pass + (p.conformance.warn || 0) + (p.conformance.fail || 0)}</span>` : ''}</div>
+        <div class="pl-desc" title="${esc(p.description)}">${esc(p.description)}</div>
+        <div class="pl-meta">${esc(p.plugin_id)} · ${esc(p.version || '未安装')}${p.latest ? ' → ' + esc(p.latest) : ''}<br>${esc(p.repo || p.source)} · 作者 ${esc(p.author || '—')}</div>
+        <div class="pl-actions">
+          <button class="btn small" data-detail="${esc(p.plugin_id)}">详情</button>
+          ${p.installed
+            ? (p.latest && p.version !== p.latest ? `<button class="btn small primary" data-op="upgrade" data-pid="${p.plugin_id}">升级到 ${esc(p.latest)}</button>` : '<button class="btn small" disabled>已安装</button>')
+            : (p.installable === false ? '<button class="btn small" disabled>暂不可安装</button>'
+              : `<button class="btn small primary" data-op="install" data-pid="${p.plugin_id}">安装${p.latest ? ' ' + esc(p.latest) : ''}</button>`)}
+        </div>
+      </div>`;
+}
+
+// ---------- 插件详情弹层（作者/仓库/平台兼容性/契约验证，W3-60） ----------
+const storeById = {};
+function openPluginDetail(pid) {
+  const p = storeById[pid];
+  if (!p) { toast('没有该插件的详情数据', 'err'); return; }
+  $$('#pdTitle').textContent = p.name + '（' + (KIND_LABEL[p.kind] || p.kind) + '）';
+  const rows = [
+    ['插件 ID', `<code>${esc(p.plugin_id)}</code>`],
+    ['作者', esc(p.author || '—')],
+    ['描述', esc(p.description || '—')],
+    ['已安装', p.installed ? `v${esc(p.version)}` : '未安装'],
+    ['最新版本', p.latest ? `v${esc(p.latest)}` : '—'],
+    ['仓库', p.repo ? `<a href="https://github.com/${esc(p.repo)}" target="_blank" rel="noreferrer">${esc(p.repo)} ${svgIcon('external', 12)}</a>` : '—'],
+    ['清单来源', `${esc(p.catalog_source || '—')}${p.catalog_updated_at ? ' · ' + esc(p.catalog_updated_at.slice(0, 10)) : ''}`],
+  ];
+  // 契约验证结果（conformance）：工具自检的通过/告警/失败计数
+  const c = p.conformance || {};
+  if (c.mode) {
+    rows.push(['契约验证', `<span class="chip ${c.fail ? 'danger' : 'ok'}">${c.fail ? '有失败' : '通过'}</span> 通过 ${c.pass || 0} · 告警 ${c.warn || 0} · 失败 ${c.fail || 0}（${esc(c.mode)}${c.at ? ' · ' + esc(c.at.slice(0, 10)) : ''}）`]);
+  } else {
+    rows.push(['契约验证', '<span class="ov-note">插件未提供验证结果（可选信息，不影响安装）</span>']);
+  }
+  // 平台兼容性：versions[] 的 os/arch 组合
+  const plats = (p.versions || []).map((v) => `${v.version}${v.os ? ' · ' + v.os + '/' + v.arch : ''}`).join('、');
+  rows.push(['平台兼容性', plats ? esc(plats) : '—']);
+  // 版本包明细
+  const vers = (p.versions || []).map((v) => `<tr><td>${esc(v.version)}</td><td>${esc(v.os || 'any')}/${esc(v.arch || 'any')}</td><td>${esc(v.file)}</td><td>${v.size ? fmtBytes(v.size) : '—'}</td></tr>`).join('');
+  $$('#pdBody').innerHTML = `
+    <table class="fee-table">${rows.map(([k, v]) => `<tr><td class="pd-k">${k}</td><td>${v}</td></tr>`).join('')}</table>
+    ${vers ? `<h4 style="margin:10px 0 4px">版本包</h4><table class="fee-table"><tr><th>版本</th><th>平台</th><th>包</th><th>大小</th></tr>${vers}</table>` : ''}`;
+  $$('#pluginDetailOverlay').classList.remove('hidden');
+}
+$$('#pdClose').addEventListener('click', () => $$('#pluginDetailOverlay').classList.add('hidden'));
+$$('#pluginDetailOverlay').addEventListener('click', (e) => { if (e.target.id === 'pluginDetailOverlay') $$('#pluginDetailOverlay').classList.add('hidden'); });
+
 // 清单拉取时间的人话化（只显示日期，够判断「多旧」）
 function fmtCatTime(iso) {
   if (!iso) return '清单时间未声明';
@@ -860,6 +1270,8 @@ function fmtCatTime(iso) {
 // 注：`#subStore` 与 `#subInstalled` 是两个独立容器，旧代码只给前者挂了监听，
 // 导致「已安装」里的升级/回滚/卸载按钮是死的。
 async function pluginAction(e) {
+  const d = e.target.closest('[data-detail]');
+  if (d) { openPluginDetail(d.dataset.detail); return; }
   const b = e.target.closest('[data-op]');
   if (!b) return;
   if (b.dataset.op === 'refresh-catalog') {
@@ -883,17 +1295,22 @@ $$('#subStore').addEventListener('click', pluginAction);
 $$('#subInstalled').addEventListener('click', pluginAction);
 async function loadInstalled() {
   const plugins = await api('/gw/plugins');
-  $$('#subInstalled').innerHTML = plugins.length === 0 ? '<div class="empty">尚未安装插件</div>' : `
-    <div class="exit">${plugins.map((p) => `
+  if (plugins.length === 0) { $$('#subInstalled').innerHTML = '<div class="empty">尚未安装插件</div>'; return; }
+  const card = (p) => `
       <div class="plugin-card">
-        <div class="pl-title">${p.name} <span class="pl-kind ${p.kind}">${p.kind === 'channel' ? '渠道' : 'Hook'}</span></div>
-        <div class="pl-meta">${p.plugin_id} · v${p.version}</div>
+        <div class="pl-title">
+          <span class="pl-icon" title="${KIND_LABEL[p.kind] || p.kind}">${svgIcon(KIND_ICON[p.kind] || 'cpu', 15)}</span>
+          <span class="pl-name" title="${esc(p.name)}">${esc(p.name)}</span>
+          <span class="pl-kind ${p.kind}">${KIND_LABEL[p.kind] || p.kind}</span>
+        </div>
+        <div class="pl-meta">${esc(p.plugin_id)} · v${esc(p.version)}</div>
         <div class="pl-actions">
           ${p.version !== p.latest ? `<button class="btn small primary" data-op="upgrade" data-pid="${p.plugin_id}">升级</button>` : ''}
           <button class="btn small" data-op="rollback" data-pid="${p.plugin_id}">回滚</button>
           <button class="btn small danger" data-op="uninstall" data-pid="${p.plugin_id}">卸载</button>
         </div>
-      </div>`).join('')}</div>`;
+      </div>`;
+  $$('#subInstalled').innerHTML = pluginGroupsHTML(plugins, card);
 }
 async function loadUpdates() {
   const u = await api('/gw/updates');
@@ -1140,7 +1557,7 @@ const HELP_HTML = `
   <div class="help-content">
     <h4>基本用法</h4>
     <ol>
-      <li>在「插件与更新」安装渠道插件；账号管理页会自动出现该插件声明的渠道按钮。需要 API Key 的渠道点击按钮填写配置，其他渠道点击按钮开始登录。</li>
+      <li>在「插件管理」安装渠道插件；账号管理页会自动出现该插件声明的渠道按钮。需要 API Key 的渠道点击按钮填写配置，其他渠道点击按钮开始登录。</li>
       <li>添加账号在账号页点击对应渠道按钮，按插件 <code>auth.methods</code> 返回的范式登录（浏览器、设备码、回调粘贴或凭据导入）；自定义模型填写配置即可。</li>
       <li>把客户端的 <b>Base URL</b> 设为顶部显示的 OpenAI 接口地址，<b>API Key</b> 用顶部显示的值。</li>
       <li>可在「设置」中修改监听地址、API-Key、管理口令与开机自启；管理口令启用后本面板需要登录。</li>
@@ -1384,13 +1801,34 @@ $$('#btnTheme').addEventListener('click', () => { renderThemeOverlay(); $$('#the
 $$('#themeClose').addEventListener('click', () => $$('#themeOverlay').classList.add('hidden'));
 // auto 模式下跟随系统深浅色变化
 window.matchMedia('(prefers-color-scheme: light)').addEventListener('change', () => { if (THEME.mode === 'auto') applyTheme(); });
+// 嵌入宿主时的主题同步：主题由宿主持有（写同一份 localStorage），本页只跟随。
+// storage 事件同源自动广播（宿主改值即触发）；message 是宿主给跳 origin 插件页广播的同一条消息，这里也接。
+// 不接这两条会出现「宿主切了暗色，iframe 里的 core 页还是亮色」。
+function applyThemeFromStore() {
+  try {
+    const t = JSON.parse(localStorage.getItem(THEME_KEY) || '{}');
+    THEME.mode = t.mode || 'auto';
+    THEME.accent = t.accent || 'blue';
+  } catch (_) { /* 读不到就保持当前 */ }
+  applyTheme();
+}
+window.addEventListener('storage', (e) => { if (!e.key || e.key === THEME_KEY) applyThemeFromStore(); });
+window.addEventListener('message', (ev) => {
+  const d = ev.data || {};
+  if (d.type === 'ww3-theme') {
+    THEME.mode = d.mode || 'auto';
+    THEME.accent = d.accent || 'blue';
+    applyTheme();
+  }
+});
 
 // ---------- 启动 ----------
 // 除主题外，先查 gateway 会话：启用了管理口令且未登录时先显示登录框。
 async function startApp() {
   await loadTopbar();
   await loadAccounts();
-  switchTab('accounts');
+  // iframe 内按 hash 路由进入对应 tab（父宿主拆分页面时用）；无 hash 时默认账号页。
+  if (location.hash) routeFromHash(); else switchTab('accounts');
 }
 (async function init() {
   loadThemePref();

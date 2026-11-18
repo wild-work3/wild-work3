@@ -78,12 +78,13 @@
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { background: var(--bg); color: var(--text); font-family: -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; font-size: 14px; transition: background .18s ease, color .18s ease; }
-#app { max-width: 1280px; margin: 0 auto; padding: 16px; }
+/* 与旧版 wild-work 一致的面板宽度（960px），不再用更宽的 1280px */
+#app { max-width: 960px; margin: 0 auto; padding: 16px; }
 
 /* 顶栏 */
 .topbar { display: flex; align-items: center; gap: 20px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 16px; flex-wrap: wrap; }
 .brand { display: flex; align-items: center; gap: 10px; }
-.logo { font-size: 26px; }
+.logo { width: 40px; height: 40px; border-radius: 8px; display: block; }
 .title { font-size: 18px; font-weight: 600; }
 .title .ver { color: var(--primary); font-size: 12px; margin-left: 6px; }
 .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
@@ -125,18 +126,11 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 /* 旧版账号页：左侧批量操作，右侧六列渠道按钮；渠道色沿用同一套 --ch-* 变量。 */
 .account-actions { align-items: flex-start; }
 .account-actions .pa-left { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-#accountAddButtons { display: grid; grid-template-columns: repeat(6, auto); gap: 8px 10px; min-width: 0; }
-#accountAddButtons .btn { white-space: nowrap; padding: 6px 10px; font-size: 12px; }
-#accountAddButtons .btn.alt { background: var(--ch-custom); border-color: var(--ch-custom); }
-#accountAddButtons .btn.alt.wb { background: var(--ch-wb); border-color: var(--ch-wb); }
-#accountAddButtons .btn.alt.wbai { background: var(--ch-wbai, var(--ch-wb)); border-color: var(--ch-wbai, var(--ch-wb)); }
-#accountAddButtons .btn.alt.qoder { background: var(--ch-qoder); border-color: var(--ch-qoder); }
-#accountAddButtons .btn.alt.qodercn, #accountAddButtons .btn.alt.qodercom { background: var(--ch-qoder); border-color: var(--ch-qoder); }
-#accountAddButtons .btn.alt.trae, #accountAddButtons .btn.alt.traecode { background: var(--ch-trae); border-color: var(--ch-trae); }
-#accountAddButtons .btn.alt.minimax { background: var(--ch-minimax); border-color: var(--ch-minimax); }
+#accountAddButtons { display: grid; grid-template-columns: repeat(6, max-content); gap: 8px 10px; min-width: 0; } /* max-content 轨道：按钮宽度=内容宽，不拉满（旧版 repeat(6,auto) 同效，但 flex 拉伸下 auto 会被撑开） */
+#accountAddButtons .btn { white-space: nowrap; padding: 6px 10px; font-size: 12px; } /* 渠道按钮配色由 JS 按 chColor(id) 内联下发（旧版 --ch-* 调色板，W3-60） */
 #accountAddButtons .btn.alt:hover { filter: brightness(.88); }
 .acct-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-@media (max-width: 1100px) { .account-actions { flex-direction: column; } #accountAddButtons { width: 100%; grid-template-columns: repeat(auto-fit, minmax(116px, 1fr)); } }
+@media (max-width: 700px) { .account-actions { flex-direction: column; } #accountAddButtons { width: 100%; grid-template-columns: repeat(auto-fit, minmax(calc((100% - 50px) / 6), 1fr)); } } /* 与旧版一致：阈值 700px（窄屏才堆叠）；响应式分支也最多 6 列：轨道最小宽 = 容器 1/6（扣 5 个 10px 列间距） */
 @media (max-width: 640px) { .acct-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* 自定义模型 Provider 列表（一个插件 N 个实例；W3-44） */
@@ -156,12 +150,16 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .acct-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 8px; position: relative; }
 .acct-card .acct-head { display: flex; align-items: center; gap: 8px; }
 .acct-card .ch-avatar { display: flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 6px; color: #fff; font-size: 13px; font-weight: 600; }
-.acct-card .nick { font-weight: 600; flex: 1; }
+.acct-card .nick { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .acct-card .credits { font-size: 20px; font-weight: 700; }
 .acct-card .credits.token-unit { color: var(--ok); }
+/* 积分文案（旧版 creditsText 同口径）：大数字 + 小字单位，不用 ¥（避免与真实货币混淆） */
+.acct-card .credits .credit-num { font-size: 20px; font-weight: 700; color: var(--text); }
+.acct-card .credits .credit-unit { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: 4px; }
+.acct-card .credits .credit-expiring { font-size: 11px; color: var(--warn); font-weight: 400; }
 .acct-card .acct-sub { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
 .acct-card .acct-actions { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
-.tooltip-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border-radius: 10px; font-size: 11px; background: var(--panel2); border: 1px solid var(--border); }
+.tooltip-badge { display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border-radius: 10px; font-size: 11px; background: var(--panel2); border: 1px solid var(--border); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tooltip-badge.warn { color: var(--warn); border-color: var(--warn); }
 .tooltip-badge.danger { color: var(--danger); border-color: var(--danger); }
 .tooltip-badge.ok { color: var(--ok); border-color: var(--ok); }
@@ -180,9 +178,38 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .ms-result tr[data-model]:hover { background: var(--panel2); }
 
 /* 信用汇总 */
-.credit-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
-.cs-item { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; }
-.cs-item .cs-v { font-weight: 600; color: var(--primary); }
+.credit-summary { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; align-items: center; }
+/* 渠道汇总 chips（旧版 cs-chip 同构）：点击筛选账号卡片 */
+.cs-title { font-size: 12px; color: var(--muted); margin-right: 2px; }
+.cs-chip { display: inline-flex; align-items: center; gap: 6px; padding: 3px 10px 3px 8px; border-radius: 999px; background: var(--panel); border: 1px solid var(--border); font-size: 12px; white-space: nowrap; }
+.cs-chip b { font-size: 12px; }
+.cs-n { color: var(--muted); font-size: 11px; }
+.cs-num { font-weight: 700; font-variant-numeric: tabular-nums; }
+.cs-tok { color: var(--primary); font-size: 11px; font-weight: 600; }
+.cs-chip.clickable { cursor: pointer; transition: border-color .15s; }
+.cs-chip.clickable:hover { border-color: var(--primary); }
+.cs-chip.clickable.on { border-color: var(--primary); background: var(--primary-soft, rgba(99,102,241,.12)); }
+.cs-chip.cs-all { padding: 3px 10px; }
+.cs-chip.cs-all .cs-n { color: var(--primary); }
+/* 图标操作按钮（旧版 icon-op 同构）：替代账号卡片上的文字按钮 */
+.acct-ops { display: inline-flex; gap: 4px; margin-left: auto; }
+.icon-op {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; border: 1px solid var(--border); border-radius: 6px;
+  background: transparent; color: var(--muted); cursor: pointer; font-size: 13px;
+  transition: all .15s;
+}
+.icon-op:hover { color: var(--primary); border-color: var(--primary); background: var(--primary-soft, rgba(99,102,241,.12)); }
+.icon-op.danger:hover { color: var(--danger); border-color: var(--danger); background: rgba(239,68,68,.1); }
+.icon-op.warn:hover { color: var(--warn); border-color: var(--warn); background: rgba(245,158,11,.12); }
+/* 卡片状态色（旧版同款）：冷却左边框、停用半透明 */
+.acct-card.cooling { border-left: 3px solid var(--warn); }
+.acct-card.disabled { opacity: .55; }
+.credits.clickable { cursor: pointer; }
+/* 积分流水分页条 */
+.pager { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.pg-info { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+#creditChart { width: 100%; height: 220px; margin-bottom: 12px; }
 
 /* 用量卡片 */
 .usage-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
@@ -197,21 +224,64 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .bar-col { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 6px; height: 100%; justify-content: flex-end; }
 .bar { width: 100%; background: var(--primary); border-radius: 4px 4px 0 0; min-height: 2px; }
 .bar-label { font-size: 11px; color: var(--muted); }
+/* 折线图（echarts 实例容器；暂用 CDN，后续优化体积） */
+.lc-title { margin: 14px 0 6px; font-size: 13px; font-weight: 600; }
+.lc-sub { font-size: 11px; color: var(--muted); font-weight: 400; }
+#usageCharts { width: 100%; height: 260px; margin-bottom: 16px; }
+.lc-empty { padding: 32px 12px; text-align: center; color: var(--muted); font-size: 12px; background: var(--panel); border: 1px dashed var(--border); border-radius: var(--radius); }
 
 /* 统计卡片 */
 .stats-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
 .warnings { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; margin-bottom: 16px; }
-.warnings .warn-title { color: var(--warn); font-weight: 600; margin-bottom: 6px; }
+.warnings .warn-title { color: var(--warn); font-weight: 600; margin-bottom: 6px; display: flex; align-items: center; gap: 6px; }
+/* 插件详情弹层的键列 */
+.fee-table td.pd-k { color: var(--muted); width: 96px; white-space: nowrap; }
+.fee-table a { color: var(--primary); text-decoration: none; display: inline-flex; align-items: center; gap: 4px; }
 .warnings li { color: var(--muted); font-size: 13px; margin-left: 18px; }
 .log { background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; font-family: monospace; font-size: 12px; color: var(--text-2); overflow-x: auto; line-height: 1.7; max-height: 320px; overflow-y: auto; }
 
 /* 费率列表 */
 .fee-list { display: flex; flex-direction: column; gap: 12px; }
+/* 费率页渠道 tab（旧版 .fees-tabs 同形）：可换行的圆角胶囊，带模型数/余额角标 */
+.fees-tabs { display: flex; flex-wrap: wrap; gap: 4px 6px; border-bottom: 1px solid var(--border); margin-bottom: 10px; padding-bottom: 8px; }
+.fees-tab { border: 1px solid var(--border); background: var(--panel); border-radius: 999px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; color: var(--muted); display: inline-flex; align-items: center; gap: 5px; }
+.fees-tab:hover { color: var(--primary); border-color: var(--primary); }
+.fees-tab.active { color: var(--primary); border-color: var(--primary); background: var(--primary-soft); font-weight: 600; }
+.fees-tab .fees-dot { font-size: 9px; line-height: 1; }
+.fees-tab .fees-tab-n { font-size: 10.5px; color: var(--muted); background: var(--panel3); border-radius: 999px; padding: 0 5px; line-height: 15px; }
+.fees-tab.active .fees-tab-n { color: var(--primary); background: var(--panel2); }
+.fees-tab .fees-tab-bal { font-size: 10.5px; color: var(--warn); }
+/* 模型 ID：等宽字体 + 悬停高亮，点击复制 */
+.fee-table code.fee-model-copy { font-family: ui-monospace, Consolas, monospace; font-size: 12px; padding: 2px 6px; border-radius: 4px; cursor: pointer; }
+.fee-table code.fee-model-copy:hover { background: var(--primary-soft); color: var(--primary); }
 .fee-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
 .fee-card h4 { margin-bottom: 10px; display: flex; align-items: center; gap: 8px; }
 .fee-table { width: 100%; border-collapse: collapse; font-size: 13px; }
 .fee-table th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 8px; border-bottom: 1px solid var(--border); }
 .fee-table td { padding: 6px 8px; border-bottom: 1px solid var(--border); }
+/* 倍率显示（旧版同款）：Free 高亮 / 已定价 / 未知（带 tooltip） */
+.rate-free { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #dcfce7; color: #15803d; font-weight: 600; font-size: 12px; border: 1px solid #86efac; cursor: default; }
+[data-mode="light"] .rate-free { background: #dcfce7; color: #15803d; }
+[data-mode="dark"] .rate-free { background: rgba(21,128,61,.18); color: #4ade80; border-color: rgba(74,222,128,.4); }
+.rate-paid { font-variant-numeric: tabular-nums; }
+.rate-unknown { display: inline-block; padding: 1px 8px; border-radius: 999px; background: var(--panel-2, #f1f5f9); color: #94a3b8; font-size: 12px; border: 1px dashed var(--border); cursor: help; }
+[data-mode="dark"] .rate-unknown { background: rgba(148,163,184,.08); }
+.rate-note { color: #d97706; font-size: 11px; }
+/* 能力图标：模型 ID 后的小 SVG 标记 */
+.cap-icons { display: inline-flex; gap: 2px; margin-left: 2px; vertical-align: middle; }
+.cap-icon { display: inline-block; line-height: 1; opacity: .75; cursor: help; }
+.cap-icon:hover { opacity: 1; }
+/* 上下文窗口标记：模型 ID 后的 (1M)/(180K) 小字标 */
+.ctx-tag { font-size: 11px; color: var(--muted); margin-left: 2px; font-variant-numeric: tabular-nums; cursor: help; }
+/* 思考档位标记：模型 ID 后的 [low·high·max] 小字标 */
+.effort-tag { font-size: 11px; color: #7c3aed; margin-left: 2px; font-family: ui-monospace, monospace; cursor: help; }
+[data-mode="dark"] .effort-tag { color: #a78bfa; }
+/* 完整模型 ID：每行模型下方显示「渠道/模型」，点击即复制 */
+.mcell { display: flex; flex-direction: column; gap: 3px; align-items: flex-start; }
+.mline { display: inline-flex; align-items: baseline; flex-wrap: wrap; }
+.full-id { display: inline-block; font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); background: rgba(125,125,125,.1); padding: 1px 6px; border-radius: 4px; cursor: pointer; user-select: all; line-height: 1.5; white-space: nowrap; }
+.full-id:hover { color: var(--primary); background: var(--primary-soft); }
+.fee-note { font-size: 12px; color: var(--muted); margin-bottom: 8px; }
 /* 表格内的状态小标（积分流水 earn/spend/expire） */
 .chip { display: inline-flex; padding: 1px 8px; border-radius: 10px; font-size: 11px; background: var(--panel2); border: 1px solid var(--border); }
 .chip.ok { color: var(--ok); border-color: var(--ok); }
@@ -223,9 +293,16 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .subtab { padding: 6px 14px; background: var(--panel2); border: 1px solid var(--border); color: var(--muted); cursor: pointer; border-radius: 6px 6px 0 0; }
 .subtab.active { background: var(--panel); color: var(--text); border-bottom-color: var(--panel); }
 .exit { display: grid; grid-template-columns: repeat(auto-fill, minmax(270px, 1fr)); gap: 12px; }
+/* 插件分组（渠道插件 / 拦截器）：小节标题 + 计数徽标 */
+.pl-group { margin-bottom: 16px; }
+.pl-group:last-child { margin-bottom: 0; }
+.pl-group-title { font-size: 13px; font-weight: 600; color: var(--text-2); margin-bottom: 8px; display: flex; align-items: center; gap: 6px; }
+.pl-group-n { font-size: 10.5px; color: var(--muted); background: var(--panel3); border-radius: 999px; padding: 0 7px; line-height: 16px; font-weight: 500; }
 .plugin-card { background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 8px; }
 .plugin-card .pl-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
-.plugin-card .pl-kind { font-size: 11px; padding: 2px 8px; border-radius: 10px; }
+.plugin-card .pl-icon { flex: none; display: inline-flex; color: var(--muted); }
+.plugin-card .pl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.plugin-card .pl-kind { flex: none; font-size: 11px; padding: 2px 8px; border-radius: 10px; }
 .plugin-card .pl-kind.channel { background: var(--ch-custom); color: #fff; }
 .plugin-card .pl-kind.hook { background: var(--ch-hook); color: #000; }
 .plugin-card .pl-kind.tool { background: var(--ch-qoder); color: #fff; }
@@ -286,6 +363,9 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 
 .empty { color: var(--muted); text-align: center; padding: 40px; font-size: 13px; }
 .hidden { display: none !important; }
+/* hidden 属性必须永远生效：.ov-body label{display:flex} 这类规则会盖掉浏览器默认的 [hidden]{display:none}，
+   表现是「自定义主机输入框/风险提示/空状态本该隐藏却一直显示」。 */
+[hidden] { display: none !important; }
 .logo-mini { font-size: 18px; }
 
 /* ---------- 主题选择器（设置 overlay 内） ---------- */
@@ -296,3 +376,9 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .theme-swatch .dot { width: 22px; height: 22px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(128, 128, 128, .35); }
 .theme-mode-seg { width: 100%; }
 .theme-mode-seg .seg-btn { flex: 1; text-align: center; }
+
+/* ---------- 嵌入模式（宿主 shell 的 iframe） ----------
+   顶栏与主导航条由 gateway 宿主统一提供（主题/配置/帮助也都在宿主顶栏），本页只负内容；
+   否则会出现两套导航 + 两个配置按钮（W3-61 反馈 #3）。直接打开本页（非 iframe）仍然完整可用。 */
+html.embedded .topbar, html.embedded .main-tabs { display: none !important; }
+html.embedded body { padding-top: 4px; }

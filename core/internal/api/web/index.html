@@ -5,7 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>wild-work3 管理面板</title>
 <meta name="color-scheme" content="dark light">
-<link rel="icon" type="image/svg+xml" href="/favicon.svg">
+<link rel="icon" type="image/png" href="favicon.png">
+<link rel="alternate icon" type="image/svg+xml" href="favicon.svg">
 <!-- 主题预置：在样式表之前应用，避免首屏闪烁（FOUC） -->
 <script>
 (function () {
@@ -15,9 +16,11 @@
   var dark = mode === 'dark' || (mode === 'auto' && !window.matchMedia('(prefers-color-scheme: light)').matches);
   el.setAttribute('data-mode', dark ? 'dark' : 'light');
   el.setAttribute('data-accent', t.accent || 'blue');
+  // 作为宿主 shell 的 iframe 嵌入时，顶栏与导航条由宿主提供，本页不再重复渲染（避免双份 chrome）
+  if (window.self !== window.top) el.classList.add('embedded');
 })();
 </script>
-<link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="style.css">
 </head>
 <body>
 <div id="app">
@@ -25,7 +28,7 @@
   <!-- 顶部 -->
   <header class="topbar">
     <div class="brand">
-      <div class="logo" id="logo">🛰</div>
+      <img class="logo" src="logo.png" alt="wild-work3">
       <div class="brand-text">
         <div class="title">wild-work3 <span class="ver" id="ver"></span></div>
         <div class="sub" id="serverLine">本地服务</div>
@@ -42,10 +45,18 @@
       </div>
     </div>
     <div class="top-icons">
-      <span class="icon-link" id="btnTheme" title="外观主题">🎨</span>
-      <span class="icon-link gear" id="btnSettings" title="设置">⚙</span>
-      <span class="icon-link" id="btnHelp" title="使用说明与风险声明">?</span>
-      <span class="icon-link" id="btnAbout" title="关于">i</span>
+      <span class="icon-link" id="btnTheme" title="外观主题">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+      </span>
+      <span class="icon-link gear" id="btnSettings" title="设置">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </span>
+      <span class="icon-link" id="btnHelp" title="使用说明与风险声明">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </span>
+      <span class="icon-link" id="btnAbout" title="关于">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+      </span>
     </div>
   </header>
 
@@ -53,10 +64,10 @@
   <section class="panel">
     <div class="main-tabs">
       <button class="mtab active" data-mtab="accounts">账号管理</button>
-      <button class="mtab" data-mtab="usage">用量与流水</button>
+      <button class="mtab" data-mtab="usage">用量流水</button>
       <button class="mtab" data-mtab="stats">运行统计</button>
-      <button class="mtab" data-mtab="fees">模型和费率</button>
-      <button class="mtab" data-mtab="plugins">插件与更新</button>
+      <button class="mtab" data-mtab="fees">模型列表</button>
+      <button class="mtab" data-mtab="plugins">插件管理</button>
     </div>
 
     <!-- ===== Tab: 账号管理 ===== -->
@@ -65,9 +76,8 @@
         <div class="pa-group pa-left">
           <button class="btn primary" id="btnRefreshAll">刷新积分</button>
           <button class="btn" id="btnCheckinAll">全部签到</button>
-          <button class="btn" id="btnImportLocal" title="从插件私有目录导入已存在的登录凭据">导入本地凭据</button>
-          <label class="chk" title="勾选后一并显示冷却中/已停用/无额度的账号">
-            <input type="checkbox" id="acctShowNa" /> 显示不可用账号
+          <label class="chk" title="默认隐藏「异常账号」：冷却中 / 已停用 / 额度耗尽的账号。勾选后一并显示，便于排查为什么积分明明有却报错">
+            <input type="checkbox" id="acctShowNa" /> 显示异常账号
           </label>
         </div>
         <div class="pa-spacer"></div>
@@ -78,13 +88,14 @@
       <div id="acctEmpty" class="empty hidden">还没有账号，点击上方渠道按钮添加</div>
     </div>
 
-    <!-- ===== Tab: 用量与流水 ===== -->
+    <!-- ===== Tab: 用量流水 ===== -->
     <div class="mtab-body hidden" id="mtabUsage">
       <div class="panel-head">
         <div class="pa-group">
           <div class="seg" id="usageRange">
-            <button class="seg-btn" data-days="1">今日</button>
-            <button class="seg-btn active" data-days="7">7日</button>
+            <button class="seg-btn" data-days="1" data-offset="0">今日</button>
+            <button class="seg-btn" data-days="1" data-offset="1">昨日</button>
+            <button class="seg-btn active" data-days="7" data-offset="0">7日</button>
           </div>
           <button class="btn small" id="btnRefreshUsage">刷新</button>
         </div>
@@ -96,13 +107,26 @@
         <div class="ucard"><div class="ucard-label">积分入项</div><div class="ucard-value ok" id="ucEarn">—</div></div>
         <div class="ucard"><div class="ucard-label">缓存利用率</div><div class="ucard-value" id="ucCache" title="缓存命中 token ÷ 上报该维度的请求的 prompt token">—</div></div>
       </div>
-      <div id="usageChart"></div>
-      <div id="usageModels"></div>
-      <div id="usageList" class="usage-list"></div>
       <div class="subtabs" id="usageSubs">
-        <button class="subtab active" data-usub="credits">积分流水</button>
+        <button class="subtab active" data-usub="token">Token 用量</button>
+        <button class="subtab" data-usub="credits">积分流水</button>
       </div>
-      <div class="subtab-body" id="subCredits"></div>
+      <div class="subtab-body" id="subToken">
+        <div class="lc-title">Token 曲线与渠道分布 <span class="lc-sub">（左：按日/按小时折线 · 右：渠道占比；悬浮查看具体值）</span></div>
+        <div id="usageCharts"></div>
+        <div id="usageModels"></div>
+        <div id="usageList" class="usage-list"></div>
+      </div>
+      <div class="subtab-body hidden" id="subCredits">
+        <div class="lc-title">积分消耗曲线 <span class="lc-sub">（按时段聚合各账号消耗，只画消耗总量前 10 的账号）</span></div>
+        <div id="creditChart"></div>
+        <div class="pager" id="creditPager">
+          <button class="btn small" id="pgPrev">‹ 上一页</button>
+          <span class="pg-info" id="pgInfo">- / -</span>
+          <button class="btn small" id="pgNext">下一页 ›</button>
+        </div>
+        <div id="creditList"></div>
+      </div>
     </div>
 
     <!-- ===== Tab: 运行统计 ===== -->
@@ -111,7 +135,6 @@
         <button class="btn small" id="btnRefreshStats">刷新</button>
       </div></div>
       <div class="stats-cards" id="statsCards"></div>
-      <div id="statsChart"></div>
       <div id="statsChannels"></div>
       <div id="statsModels"></div>
       <div id="statsFallbacks"></div>
@@ -123,13 +146,14 @@
       <pre id="logView" class="log"></pre>
     </div>
 
-    <!-- ===== Tab: 模型和费率 ===== -->
+    <!-- ===== Tab: 模型列表（旧版形态：渠道 tab 行 + 当前渠道模型表） ===== -->
     <div class="mtab-body hidden" id="mtabFees">
       <div class="panel-head"><div class="pa-group"><button class="btn small" id="btnRefreshFees">刷新</button><button class="btn small" id="btnModelSearch" title="跨全部渠道按关键字搜模型">模型查找</button></div></div>
+      <div id="feeTabs" class="fees-tabs"></div>
       <div id="feeList" class="fee-list"></div>
     </div>
 
-    <!-- ===== Tab: 插件与更新 ===== -->
+    <!-- ===== Tab: 插件管理 ===== -->
     <div class="mtab-body hidden" id="mtabPlugins">
       <div class="subtabs">
         <button class="subtab active" data-sub="store">插件商店</button>
@@ -353,6 +377,15 @@
       </div>
     </div>
 
+    <!-- ===== 插件详情（作者/仓库/平台兼容性/契约验证） ===== -->
+    <div class="overlay hidden" id="pluginDetailOverlay">
+      <div class="overlay-box wide">
+        <h3 id="pdTitle">插件详情</h3>
+        <div class="ov-body" id="pdBody"></div>
+        <div class="ov-actions"><button class="btn" id="pdClose">关闭</button></div>
+      </div>
+    </div>
+
     <!-- ===== 通用确认 ===== -->
     <div class="overlay hidden" id="confirmOverlay">
       <div class="overlay-box narrow">
@@ -370,6 +403,7 @@
 
   </section>
 </div>
-<script src="/app.js"></script>
+<script src="https://registry.npmmirror.com/echarts/5.5.1/files/dist/echarts.min.js"></script>
+<script src="app.js"></script>
 </body>
 </html>

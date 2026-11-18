@@ -121,7 +121,7 @@ func TestDiffCreditsSnapshotPersist(t *testing.T) {
 	}
 	_ = l1.DiffCredits("ch1", "u1", []meta.ResourceItem{mk("pack-a", 100, 0, 100, "")}, f(100))
 	l1.Close()
-	if _, err := os.Stat(filepath.Join(dir, "credit-snapshot.json")); err != nil {
+	if _, err := os.Stat(filepath.Join(dir, "snapshot"+sep+"credit.json")); err != nil {
 		t.Fatalf("快照文件应存在: %v", err)
 	}
 	l2, err := Open(dir)

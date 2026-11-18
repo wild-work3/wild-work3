@@ -3,20 +3,15 @@
 // 术语（W3-40）：全项目统一叫 stat。旧版 dev 里叫 ledger，仅为历史叫法；
 // 本包与之语义等价（记账唯一事实源，`/core/usage`、`/core/stats` 的数据源）。
 //
-// 文件布局（W3-46）：
+// 文件布局（W3-58）：**单目录平铺**，全部信息在文件名里。
 //
-//	<data>/core/stat/usage/20261102/<channel_id>.jsonl    每行省略 channel_id，含 account_uid
-//	<data>/core/stat/credit/20261102/<channel_id>.jsonl
-//	<data>/core/stat/fail/20261102.jsonl                  全部失败（含无法归渠道的），行内带 channel_id
-//	<data>/core/stat/credit-snapshot.json                 积分差分快照
+//	<stat>/usage@<channel_id>@<YYYYMMDD>.jsonl    每行省略 channel_id，含 account_uid
+//	<stat>/credit@<channel_id>@<YYYYMMDD>.jsonl
+//	<stat>/fail@<YYYYMMDD>.jsonl                  全部失败（含无法归渠道的），行内带 channel_id
+//	<stat>/snapshot@credit.json                   积分差分快照（跨日状态）
 //
-// 为什么按日 + 按渠道分文件（替代旧的按月单文件 usage-YYYYMM.jsonl）：
-//   - 看单日流水不必加载整月冗余（用户 m02121 的直接诉求）；
-//   - 渠道改名 = 每个日目录里一次 rename(2)，不必逐行重写内容
-//     （旧实现重写命中行会重新序列化、字段顺序变了，与「事实源字节稳定」相悖）；
-//   - 没有流量的渠道不产生文件，不做叠加方案（不做「共用文件 + 渠道目录」双写）。
-//
-// 代价是读 7 天要开 N×7 个小文件（用户 m02121 明确认为可接受），故查询侧不做缓存。
+// 为什么平铺（取代 W3-46 的「前缀/日期/渠道」三层）：统计统一落在共享的 data/stats/，
+// 目录本身不再表达任何维度（用户 m00670 决议，见 AGENTS W3-58）。
 package stat
 
 import (
@@ -26,6 +21,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -97,12 +94,14 @@ type FailRecord struct {
 const keepDays = 7
 
 // 目录/文件名约定（都是契约的一部分：改名迁移与查询都按这里走）。
+//
+// 注意 `unknownChannel` 用 `@none` 形态：渠道 ID 的合法字符集（api.go channelIDPattern）
+// 不允许 `@`，故不可能与真实渠道撞名；旧值 `_none` 会被 `_` 开的合法 ID 撞上。
 const (
-	subUsage        = "usage"
-	subCredit       = "credit"
-	subFail         = "fail"
-	dayLayout       = "20060102"
-	unknownChannel  = "_none" // 无法归渠道的记录独占一个文件名，避免与真实渠道 ID 冲突
+	fileUsage       = "usage"
+	fileCredit      = "credit"
+	fileFail        = "fail"
+	unknownChannel  = "@none" // 无法归渠道的记录独占一个文件名，避免与真实渠道 ID 冲突
 	failMessageCap  = 500     // 错误摘要截断长度
 	lineScannerSize = 4 << 20 // 单行上限（宽请求的 usage 行也就几百字节）
 )
@@ -151,9 +150,6 @@ func (l *Book) AppendUsage(r UsageRecord) {
 		r.TS = nowTS()
 	}
 	day, ch := dayOfTS(r.TS), r.ChannelID
-	if ch == "" {
-		ch = unknownChannel
-	}
 	r.ChannelID = "" // 归属落在文件名上，行内不重复（省 8~13% 行宽）
 	b, err := json.Marshal(r)
 	if err != nil {
@@ -161,7 +157,7 @@ func (l *Book) AppendUsage(r UsageRecord) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.appendLine(filepath.Join(l.dir, subUsage, day, ch+".jsonl"), b)
+	l.appendLine(l.usageFile(parseDayOrNow(day), ch), b)
 }
 
 // AppendCredit 记一条积分变动。
@@ -170,9 +166,6 @@ func (l *Book) AppendCredit(r CreditRecord) {
 		r.TS = nowTS()
 	}
 	day, ch := dayOfTS(r.TS), r.ChannelID
-	if ch == "" {
-		ch = unknownChannel
-	}
 	r.ChannelID = ""
 	b, err := json.Marshal(r)
 	if err != nil {
@@ -180,7 +173,7 @@ func (l *Book) AppendCredit(r CreditRecord) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.appendLine(filepath.Join(l.dir, subCredit, day, ch+".jsonl"), b)
+	l.appendLine(l.creditFile(parseDayOrNow(day), ch), b)
 }
 
 // AppendFail 记一条失败（每天一个文件，渠道放在行内，允许为空）。
@@ -197,14 +190,11 @@ func (l *Book) AppendFail(r FailRecord) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.appendLine(filepath.Join(l.dir, subFail, dayOfTS(r.TS)+".jsonl"), b)
+	l.appendLine(l.failFile(parseDayOrNow(dayOfTS(r.TS))), b)
 }
 
 // appendLine 追加一行并立即关闭（不传 bufio：单行写没必要）。调用方须持锁。
 func (l *Book) appendLine(path string, raw []byte) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
-	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return
@@ -213,14 +203,14 @@ func (l *Book) appendLine(path string, raw []byte) {
 	_ = f.Close()
 }
 
-// QueryUsage 读最近 days 天用量（按日目录逐文件扫描，行内补回 channel_id）。
+// QueryUsage 读最近 days 天用量（平铺文件名按日期筛选，行内补回 channel_id）。
 func (l *Book) QueryUsage(days int) []UsageRecord {
 	if days <= 0 {
 		days = 7
 	}
 	cutoff := time.Now().AddDate(0, 0, -days)
 	var out []UsageRecord
-	l.scanDays(subUsage, cutoff, func(ch string, line []byte) {
+	l.scanDay(fileUsage, cutoff, func(ch string, line []byte) {
 		var r UsageRecord
 		if json.Unmarshal(line, &r) != nil {
 			return
@@ -228,7 +218,7 @@ func (l *Book) QueryUsage(days int) []UsageRecord {
 		if t, ok := parseTS(r.TS); ok && t.Before(cutoff) {
 			return
 		}
-		if ch != unknownChannel { // "_none" 保持空渠道，沿用「无渠道记录不计入渠道维度」
+		if ch != unknownChannel { // "@none" 保持空渠道，沿用「无渠道记录不计入渠道维度」
 			r.ChannelID = ch
 		}
 		out = append(out, r)
@@ -243,7 +233,7 @@ func (l *Book) QueryCredits(days int) []CreditRecord {
 	}
 	cutoff := time.Now().AddDate(0, 0, -days)
 	var out []CreditRecord
-	l.scanDays(subCredit, cutoff, func(ch string, line []byte) {
+	l.scanDay(fileCredit, cutoff, func(ch string, line []byte) {
 		var r CreditRecord
 		if json.Unmarshal(line, &r) != nil {
 			return
@@ -265,20 +255,26 @@ func (l *Book) QueryFails(days, limit int) []FailRecord {
 		days = 7
 	}
 	cutoff := time.Now().AddDate(0, 0, -days)
-	fdir := filepath.Join(l.dir, subFail)
-	ents, err := os.ReadDir(fdir)
+	// 收集保留窗口内的失败文件，**按日期从新到旧**处理
+	type dayFile struct{ day, path string }
+	var files []dayFile
+	ents, err := os.ReadDir(l.dir)
 	if err != nil {
 		return nil
 	}
-	var out []FailRecord
-	// ReadDir 按名升序 = 按日升序，故反向遍历日文件得「新的一天在前」
-	for i := len(ents) - 1; i >= 0; i-- {
-		name := ents[i].Name()
-		if !strings.HasSuffix(name, ".jsonl") {
+	for _, e := range ents {
+		if e.IsDir() {
 			continue
 		}
-		var day []FailRecord // 日文件内部是追加序（旧在前），单独反转后追加
-		readLines(filepath.Join(fdir, name), func(line []byte) {
+		if d, ok := parseDayFile(fileFail, e.Name()); ok && d >= cutoff.Format(dayLayout) {
+			files = append(files, dayFile{d, filepath.Join(l.dir, e.Name())})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].day > files[j].day })
+	var out []FailRecord
+	for _, f := range files {
+		var day []FailRecord // 文件内部是追加序（旧在前），单独反转后追加
+		readLines(f.path, func(line []byte) {
 			var r FailRecord
 			if json.Unmarshal(line, &r) != nil {
 				return
@@ -298,27 +294,25 @@ func (l *Book) QueryFails(days, limit int) []FailRecord {
 	return out
 }
 
-// scanDays 按日遍历指定前缀的流水（[cutoff 当天, 今天]），对每个渠道文件逐行回调。
+// scanDay 遍历平铺目录里 [cutoff 当天, 今天] 的指定类型流水文件，对每行回调 (渠道 ID, 行)。
 //
-// 目录方向是「前缀/日/渠道.jsonl」：查某天全渠道 = 1 次 readdir（面板主流用法），
-// 查某渠道 N 天 = N 次 readdir，两种都只多一层。
-func (l *Book) scanDays(prefix string, cutoff time.Time, fn func(ch string, line []byte)) {
-	base := filepath.Join(l.dir, prefix)
-	now := time.Now()
-	for d := dayStart(cutoff); !d.After(now); d = d.AddDate(0, 0, 1) {
-		dir := filepath.Join(base, d.Format(dayLayout))
-		ents, err := os.ReadDir(dir)
-		if err != nil {
-			continue // 当天没流水 = 没这个目录，正常
+// 只认严格命名的 `<kind>@<id>@<YYYYMMDD>.jsonl`：同目录还有 body-trace 等调试产物与
+// 快照文件，绝不能按宽泛前缀或「结尾是数字」误删误读。
+func (l *Book) scanDay(kind string, cutoff time.Time, fn func(ch string, line []byte)) {
+	ents, err := os.ReadDir(l.dir)
+	if err != nil {
+		return
+	}
+	from := cutoff.Format(dayLayout)
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
 		}
-		for _, e := range ents {
-			name := e.Name()
-			if e.IsDir() || !strings.HasSuffix(name, ".jsonl") {
-				continue // 未识别文件一律不碰
-			}
-			ch := strings.TrimSuffix(name, ".jsonl")
-			readLines(filepath.Join(dir, name), func(line []byte) { fn(ch, line) })
+		ch, day, ok := parseChannelFile(kind, e.Name())
+		if !ok || day < from {
+			continue
 		}
+		readLines(filepath.Join(l.dir, e.Name()), func(line []byte) { fn(ch, line) })
 	}
 }
 
@@ -326,6 +320,14 @@ func (l *Book) scanDays(prefix string, cutoff time.Time, fn func(ch string, line
 func dayStart(t time.Time) time.Time {
 	t = t.Local()
 	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
+}
+
+// parseDayOrNow 把 `YYYYMMDD` 还原成当天零点；解析失败退回今天。
+func parseDayOrNow(day string) time.Time {
+	if t, err := time.ParseInLocation(dayLayout, day, time.Local); err == nil {
+		return t
+	}
+	return dayStart(time.Now())
 }
 
 // readLines 逐行读一个 JSONL 文件（不存在即跳过）。
@@ -346,54 +348,63 @@ func readLines(path string, fn func(line []byte)) {
 	}
 }
 
-// cleanupDays 删除保留窗口之外的日目录与失败日志（启动时一次性）。
+// cleanupDays 删除保留窗口之外的流水文件（启动时一次性）。
 //
-// 只有一个保留维度（keepDays）。旧的按月分段机制连同 keepMonths/monthsInRange/
-// trimCurrentMonth 一起删除：按月分段本身是为「跨月看不到数据」打的补丁，
-// 按日分文件后这个问题的前提不存在了。
+// 只删**严格命名**的 `<kind>@<id>@<YYYYMMDD>.jsonl` / `fail@<YYYYMMDD>.jsonl`；
+// 快照 `snapshot@credit.json` 不带日期，天然不在候选内；body-trace 等调试产物也不碰。
 func (l *Book) cleanupDays() {
 	cutoff := time.Now().AddDate(0, 0, -keepDays).Format(dayLayout)
-	for _, prefix := range []string{subUsage, subCredit} {
-		base := filepath.Join(l.dir, prefix)
-		ents, err := os.ReadDir(base)
-		if err != nil {
+	ents, err := os.ReadDir(l.dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		if e.IsDir() {
 			continue
 		}
-		for _, e := range ents {
-			if e.IsDir() && e.Name() < cutoff {
-				_ = os.RemoveAll(filepath.Join(base, e.Name()))
+		name := e.Name()
+		if day, ok := parseDayFile(fileFail, name); ok {
+			if day < cutoff {
+				_ = os.Remove(filepath.Join(l.dir, name))
 			}
+			continue
 		}
-	}
-	fdir := filepath.Join(l.dir, subFail)
-	if ents, err := os.ReadDir(fdir); err == nil {
-		for _, e := range ents {
-			if name := e.Name(); strings.HasSuffix(name, ".jsonl") && strings.TrimSuffix(name, ".jsonl") < cutoff {
-				_ = os.Remove(filepath.Join(fdir, name))
+		for _, kind := range []string{fileUsage, fileCredit} {
+			if _, day, ok := parseChannelFile(kind, name); ok && day < cutoff {
+				_ = os.Remove(filepath.Join(l.dir, name))
+				break
 			}
 		}
 	}
 	l.noticeLegacyLayout()
 }
 
-// noticeLegacyLayout 旧布局（单文件 usage.jsonl / 按月分段 usage-YYYYMM.jsonl）不再读取。
+// noticeLegacyLayout 旧布局（三层目目录 usage/<day>/<ch>.jsonl、按月单文件、
+// 未平铺的 stats.jsonl）不再读取。
 //
-// 按 W3-37 定案 4（ww3 未发布，除 auths/ 外无兼容义务）不做迁移，但也不删——
-// 那是用户数据，删不删该由人决定；这里只在联调时提示一行。
+// 按 W3-58（ww3 未发布）不做迁移，但也不删——那是用户数据，删不删该由人决定；
+// 这里只在联调时提示一行。已平铺文件命名以 `kind@` 开头，不会被误报。
 func (l *Book) noticeLegacyLayout() {
 	ents, err := os.ReadDir(l.dir)
 	if err != nil {
 		return
 	}
 	for _, e := range ents {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-			continue
+		name := e.Name()
+		if e.IsDir() {
+			fmt.Fprintf(os.Stderr, "[stat] 发现旧布局子目录 %s（已不再读取，可手工删除）\n", name)
+			return
 		}
-		if strings.HasPrefix(e.Name(), "body-trace-") {
-			continue // 请求体摘要分片走自己的生命周期
+		if strings.HasPrefix(name, "body-trace-") || name == "snapshot@credit.json" {
+			continue // 调试产物与快照走自己的生命周期
 		}
-		fmt.Fprintf(os.Stderr, "[stat] 发现旧布局流水 %s（已不再读取，可手工删除）\n", e.Name())
-		return
+		if strings.Contains(name, sep) {
+			continue // 已平铺文件
+		}
+		if strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".json") {
+			fmt.Fprintf(os.Stderr, "[stat] 发现旧布局流水 %s（已不再读取，可手工删除）\n", name)
+			return
+		}
 	}
 }
 
@@ -430,6 +441,9 @@ func parseTS(s string) (time.Time, bool) {
 	}
 	var n int64
 	if _, err := fmt.Sscanf(s, "%d", &n); err == nil && n > 0 {
+		return time.Unix(n, 0), true
+	}
+	if n, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil && n > 0 {
 		return time.Unix(n, 0), true
 	}
 	return time.Time{}, false

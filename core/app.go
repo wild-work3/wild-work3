@@ -54,6 +54,7 @@ type application struct {
 	hooks      string // 拦截器链覆盖（--hooks：none / id1,id2；空 = 从配置读）
 	gwListen   string // gateway 对外监听（只用于「打开错端口」提示，空=未知）
 	log        *cli.Logger
+	tr         *cli.Tracer // 请求/响应落盘（可为 nil）
 
 	store  *config.Store
 	pool   *pool.Pool
@@ -87,7 +88,8 @@ func (a *application) init() error {
 	}
 	// 错端口防呆：core 知道 gateway 的对外地址后，浏览器直连 core 端口时才能给出可点的正确地址。
 	api.SetGatewayListen(a.gwListen)
-	led, err := stat.Open(filepath.Join(a.dataDir, "stat"))
+	// W3-58：统计平铺在共享数据根的 data/stats/（core 与插件同目录，靠文件名前缀区分）。
+	led, err := stat.Open(filepath.Join(a.dataDir, "stats"))
 	if err != nil {
 		return fmt.Errorf("打开流水失败: %w", err)
 	}
@@ -109,6 +111,8 @@ func (a *application) init() error {
 	for _, ch := range cfg.Channels {
 		p.ClearChannelPenalty(ch.ID)
 	}
+	// 请求/响应落盘（W3-59，WW3_TRACE=1 时才非 nil）：联调复盘用，写入 <data>/logs/。
+	a.tr = cli.Trace(a.dataDir, "core")
 	rt := runtime.New(a.pluginsDir, a.dataDir)
 	rt.SetLogger(a.log) // 拦截器链的降级/失败告警落 core.log
 	if err := rt.Discover(); err != nil {
@@ -166,7 +170,7 @@ func (a *application) init() error {
 	}
 	a.store, a.led, a.pool, a.rt, a.router = st, led, p, rt, router
 	a.srv = &api.Server{Store: st, Pool: p, RT: rt, Stat: led, Router: router,
-		Ver: map[string]string{"core": coreVersion, "ipc": "1"}}
+		Ver: map[string]string{"core": coreVersion, "ipc": "1"}, Log: a.log, DataDir: a.dataDir}
 	return nil
 }
 
@@ -275,6 +279,8 @@ func (a *application) runStdioOnly() {
 	}
 	defer a.led.Close()
 	a.syncAccounts()
+	// 注意：不在启动时补刷新模型清单（W3-42：构建/预置不打真实上游，models 刷新留给运行期 UI）；
+	// 费率页打开时对空渠道懒刷新（web/app.js loadFees）。
 	a.startScheduler()
 	a.serveIPC()
 	a.stopPlugins()
@@ -323,11 +329,70 @@ func (a *application) serveIPC() {
 		return mustJSON(map[string]any{"state": "ok", "plugins": len(a.rt.Plugins())}), nil
 	})
 	ipc.Handle("chat.generate", a.handleIPCGenerate)
+	ipc.Handle("systemone.decide", a.handleIPCAbility("systemone.decide", "systemone"))
+	ipc.Handle("images.generate", a.handleIPCAbility("images.generate", "image"))
+	// gateway 内部读 core 运行时状态（默认渠道），走 IPC 而非 HTTP 回环（W3-62 定案 2）。
+	ipc.Handle("state.get", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		return mustJSON(map[string]any{"default_channel": a.store.Get().DefaultChannel}), nil
+	})
+	// gateway 管理面读 core 版本 / 已发现插件清单（W3-62 定案 2：内部对表走 IPC）。
+	ipc.Handle("version.get", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		return mustJSON(map[string]any{"version": coreVersion}), nil
+	})
+	ipc.Handle("plugins.list", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		// 只回 plugin_id → manifest 自报版本（gateway 商店「已安装/版本」对表用）。
+		out := map[string]string{}
+		for _, p := range a.rt.Plugins() {
+			out[p.Met.ID] = p.Met.Version
+		}
+		return mustJSON(map[string]any{"plugins": out}), nil
+	})
+	// gateway CLI 自测（chat/models）取渠道模型清单走 IPC（W3-62 定案 2）。
+	ipc.Handle("channels.list", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		type ch struct {
+			ChannelID string   `json:"channel_id"`
+			Enabled   bool     `json:"enabled"`
+			Models    []string `json:"models"`
+		}
+		var out []ch
+		for _, c := range a.store.Get().Channels {
+			out = append(out, ch{ChannelID: c.ID, Enabled: c.Enabled, Models: c.Models})
+		}
+		return mustJSON(map[string]any{"channels": out}), nil
+	})
 	ipc.Handle("shutdown", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
 		return mustJSON(map[string]any{"ok": true}), nil
 	})
 	if err := ipc.Serve(context.Background()); err != nil {
 		a.log.Errorf("IPC 退出: %v", err)
+	}
+}
+
+// handleIPCAbility 把 systemone.decide / images.generate 两个标准可选能力暴露为 IPC 方法，
+// 供 gateway 内部直接调用（不再经 core 的 HTTP 管理面回环）。
+//
+// 与 HTTP 管理面的 /api/systemone、/api/images/generate 共用同一份 abilityExec 逻辑，
+// 只是错误回传形态不同：IPC 用 jsonl.ErrObj（kind/scope），HTTP 用 abilityErr（含 HTTP 状态码）。
+func (a *application) handleIPCAbility(method, virtualModel string) rpc.MethodFunc {
+	return func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		var req struct {
+			ChannelID string          `json:"channel_id"`
+			UID       string          `json:"uid"`
+			Params    json.RawMessage `json:"params"`
+		}
+		if len(p) > 0 {
+			if err := json.Unmarshal(p, &req); err != nil {
+				return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "参数解析失败: %v", err)
+			}
+		}
+		res, err := a.srv.AbilityExec(ctx, method, virtualModel, req.ChannelID, req.UID, req.Params)
+		if err != nil {
+			if ae, ok := api.AsAbilityErr(err); ok {
+				return nil, jsonl.Errorf(ae.Kind, ae.Scope, "%s", ae.Msg)
+			}
+			return nil, jsonl.Errorf(errkind.Server, errkind.ScopeChannel, "%v", err)
+		}
+		return res, nil
 	}
 }
 
@@ -338,7 +403,9 @@ func (a *application) handleIPCGenerate(ctx context.Context, raw jsonl.RawMessag
 		return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "请求解析失败: %v", err)
 	}
 	start := time.Now()
-	a.log.Infof("chat.generate model=%s stream=%v msgs=%d tools=%d conv=%s", req.Model, req.Stream, len(req.Messages), len(req.Tools), req.ConversationID)
+	rid := cli.RequestID()
+	a.log.Infof("chat.generate rid=%s model=%s stream=%v msgs=%d tools=%d conv=%s", rid, req.Model, req.Stream, len(req.Messages), len(req.Tools), req.ConversationID)
+	a.tr.Req("IPC", "chat.generate", nil, raw)
 	// 请求体构成摘要（诊断用，默认关；旧版 stat.TraceBody 同口径）：
 	// 只记条数/角色分布/体量 Top10 + 每条前 200 字，用来定位「上下文为何膨胀」。
 	// env 用原始 params 字节（就是客户端请求的归一化体，未经任何改写）。
@@ -393,6 +460,8 @@ func (a *application) handleIPCGenerate(ctx context.Context, raw jsonl.RawMessag
 		rec.PromptReported, rec.CompletionReported, rec.TotalReported = res.Usage.PromptReported, res.Usage.CompletionReported, res.Usage.TotalReported
 		rec.PromptEstimated, rec.CompletionEstimated, rec.TotalEstimated = res.Usage.PromptEstimated, res.Usage.CompletionEstimated, res.Usage.TotalEstimated
 		rec.TimeMs, rec.FirstTokenMs = res.Usage.TimeMs, res.Usage.FirstTokenMs
+		a.tr.Event("result", map[string]any{"rid": rid, "channel": res.ChannelID, "account": res.AccountUID,
+			"attempts": res.Attempts, "usage": res.Usage, "fallback_from": res.FallbackFrom})
 		if res.Usage.Cache != nil {
 			rec.CachedTokens, rec.CachedReported = res.Usage.Cache.Cached, res.Usage.Cache.CachedReported
 			rec.CacheWriteTokens, rec.CacheWriteReported = res.Usage.Cache.Write, res.Usage.Cache.WriteReported
@@ -431,7 +500,8 @@ func (a *application) handleIPCGenerate(ctx context.Context, raw jsonl.RawMessag
 		msg := cleanErrMsg(err) // 去掉 rpc.RPCError 自带的 "[kind]scope: " 前缀，避免二次拼接
 		// 上游明示的重试等待（排队/限流）透传给下游，客户端据此退避（旧版 Queued.retryAfter）。
 		retryAfter := rpc.RetryAfterOf(err).Milliseconds()
-		a.log.Errorf("chat.generate 失败 model=%s kind=%s scope=%s 耗时=%dms: %s", req.Model, kind, scope, time.Since(start).Milliseconds(), msg)
+		a.log.Errorf("chat.generate 失败 rid=%s model=%s kind=%s scope=%s 耗时=%dms: %s", rid, req.Model, kind, scope, time.Since(start).Milliseconds(), msg)
+		a.tr.Error(string(kind), string(scope), msg, map[string]any{"rid": rid, "model": req.Model, "channel": rec.ChannelID})
 		out := map[string]any{"kind": kind, "scope": scope, "message": msg, "retryable": errkind.Rotatable(kind)}
 		if retryAfter > 0 {
 			out["retry_after_ms"] = retryAfter

@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 
 	"wild-work3/main/protocol/cli"
 )
@@ -30,6 +31,7 @@ func main() {
 	hooks := cServe.Str("hooks", "", "拦截器链覆盖：none=禁用全部；id1,id2=只启用指定实例；空=从配置读")
 	listen := cServe.Str("listen", "", "管理面监听（覆盖 config.json 的 core 段）")
 	gwListen := cServe.Str("gw-listen", os.Getenv("WW3_GATEWAY_LISTEN"), "gateway 对外监听（仅用于「打开错端口」提示，不落盘）")
+	// --trace 由 cli 外壳统一处理（W3-59），子进程通过 WW3_TRACE 继承。
 
 	cStdio := app.Cmd("stdio", "只跑 stdio IPC（gateway / CLI 自驱动子进程用）")
 	sdata := cStdio.Str("data", defaultDataDir(), "数据目录")
@@ -60,7 +62,7 @@ func main() {
 
 	// core 可被 gateway 自动替换，本行只给人工排障用（版本与 /api/health 同源）。
 	app.SetVersion(func() string {
-		return fmt.Sprintf("ww3-core %s｜IPC 协议 1｜升级由 gateway 劾担（重命名当前 exe 后放入新文件）", coreVersion)
+		return fmt.Sprintf("ww3-core %s｜IPC 协议 1｜升级由 gateway 承担（重命名当前 exe 后放入新文件）", coreVersion)
 	})
 
 	cmd, err := app.Parse(os.Args[1:])
@@ -87,6 +89,10 @@ func main() {
 		dd, pp = *udata, *uplugins
 	}
 
+	// 路径一律绝对化：相对 --plugins 会让插件 spawn 的 fork/exec 在插件子进程里找不到文件
+	// （实测 dist 装置下 20 个插件全部取 manifest 失败，而 /core/plugins 只表现为空数组）。
+	dd, pp, cf = absPath(dd), absPath(pp), absPath(cf)
+
 	// 日志统一落 <data>/logs/core.log；插件子进程各自落 <插件根>/logs/<plugin>.log
 	log, err := cli.NewLogger("core", cli.LogPath(dd, "core"))
 	if err != nil {
@@ -111,4 +117,15 @@ func main() {
 	default:
 		app2.runServe()
 	}
+}
+
+// absPath 把命令行/环境变量里的相对路径按当前 cwd 展开；失败就原样返回（不阻断启动）。
+func absPath(p string) string {
+	if p == "" {
+		return ""
+	}
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
 }

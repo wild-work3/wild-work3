@@ -25,6 +25,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -50,12 +51,22 @@ const (
 	// 真实上游首字慢时整段超过 30s 很常见（raccoon 实测 33.5s、26s，被 30s 卡成
 	// context deadline exceeded）。与插件侧 `timeout` 配置默认值 300 保持一致。
 	ChatTimeout = 300 * time.Second
+	// ManifestTimeout 是启动时对插件跑一次 `manifest` 的超时上限（W3-58）。
+	//
+	// 正常情况下 manifest 只序列化内存结构，几十毫秒；但 Python/Node 插件要拉起解释器，
+	// 且用户可能把 entry.json 指向一个卡死的命令——不能因此拖死 core 启动。
+	ManifestTimeout = 10 * time.Second
+	// DiscoverMaxConcurrent 是 Discover 阶段同时 spawn 插件进程取 manifest 的上限。
+	// 串行 20 个进程冷启动实测 ~1s；并发 4 个降到 ~200ms，且避免 20 个进程一起
+	// spawn 互相抢占（Windows 进程创建昂贵，W3-63 启动提速）。
+	DiscoverMaxConcurrent = 4
 )
 
-// Plugin 一个已安装插件（可执行文件 + 元数据）。
+// Plugin 一个已安装插件（启动命令行 + 内存里的运行时元数据）。
 type Plugin struct {
 	Met    meta.Manifest
-	Exe    string // 可执行文件绝对路径
+	Exe    string   // 启动用的可执行文件/解释器绝对路径
+	Args   []string // 透传给 exe 的前缀参数（entry.json 的 args；单 exe 插件为空）
 	Dir    string
 	Source string // official | community
 }
@@ -81,8 +92,8 @@ type cachedMsg struct {
 	at  time.Time
 }
 
-// New 创建管理器；pluginsDir 为插件安装根目录（<dir>/<plugin_id>/<version>/...），
-// dataDir 为 core 数据目录（stat/pool-state/core.log 在此；插件可变量在 <dataDir>/plugins/<id>/）。
+// New 创建管理器；pluginsDir 为插件安装根目录（W3-58：`<plugins>/<id>@<kind>/`，无版本层），
+// dataDir 为共享数据根（插件 `--data` 指向它；stat/logs/config.json 都在其下）。
 func New(pluginsDir, dataDir string) *Manager {
 	return &Manager{
 		plugins: map[string]*Plugin{},
@@ -119,28 +130,21 @@ func (m *Manager) Plugins() []*Plugin {
 	return out
 }
 
-// SubPlugins 是 core 数据根下存放各插件可变量的子目录名（W3-39）。
-const SubPlugins = "plugins"
-
-// PluginDataDir 返回插件的**数据根目录**＝<core data>/plugins/<plugin_id>（W3-39）。
+// SubPlugins 已废除（W3-58）：插件不再有私有数据根，全部共用 `<安装根>/data`。
 //
-// 为什么不再放在安装根 `<plugins>/<id>`（旧 W3-27）：安装树里只应装「可替换的 exe+manifest」，
-// 而凭据/日志/统计是要跟版本、跟卸载存活的可变量。两者混在同一棵树下，卸载/回滚随时威胁数据
-// （原先靠 store.keepOnUninstall 白名单当护栏），备份还要跨 dist/data 与 dist/plugins/*/ 两处。
-// 拆开后：升级/回滚只换二进制（W3-39 第 5 条）、卸载可整目录 RemoveAll、备份＝拷一个 data。
+// PluginDataDir 返回交给插件的 `--data` 值。
 //
-// 为什么落在 **core 的数据根之内** 而不是与 core 平级的 `<data>/plugins/`：① 本方法的值
-// 会作为 `--data` 交给插件，作用域就该和调用它的 core 一致——两个 core 实例各用一份凭据，
-// 比共享一份更安全（不会出现 A 登录的账号被 B 拿去打真实上游、账单记到 A 头上）；
-// ② 平级方案要靠「core 数据目录的父目录＝共享根」这个约定反推（`config.go:126` 为找
-// config.json 才有的规则），把 `--data X` 直接指到别处时会算出 X/../plugins，跑出用户预期。
-//
-// 仍保持「一插件一根」：归属以插件 ID 为界（ID 由商店登记保证唯一，默认取仓库名去掉 -ext/-hook，
-// W3-39 第 2 条），插件之间不得互读；core/gateway 可直接读（第 3 条）。数据文件的跨版本兼容性
-// 由插件自己保证（第 5 条），所以这里不再掺版本号。
+// W3-58：集成运行时所有插件共用同一个数据根（= core 的 `--data`），
+// 凭据/统计/日志靠文件名前缀区分归属；单插件独立运行时仍可用 `--data` 指向任意目录。
 func (m *Manager) PluginDataDir(pluginID string) string {
-	return filepath.Join(m.dataDir, SubPlugins, pluginID)
+	_ = pluginID // 参数保留：调用方语义仍是「这个插件的数据目录」，只是现在大家共用一个
+	return m.dataDir
 }
+
+// NotFoundError 旧布局检测：明确报错而非静默兼容（W3-58 未正式发版，不做迁移）。
+var (
+	errLegacyLayout = fmt.Errorf("检测到旧布局（<id>/<ver>/ 或 manifest.json）：W3-58 起插件目录必须是 <id>@<kind>/，请清理后重装")
+)
 
 // preparePluginData 备好插件的数据根：<core data>/plugins/<id>/（0700），并把旧布局
 // （<plugins>/<id>/{auths,logs,stat}，即可变量混在安装根里）搬进来。
@@ -221,7 +225,11 @@ func copyTree(src, dst string) error {
 	})
 }
 
-// Discover 扫描插件目录，识别 <id>/<ver>/manifest.json + 可执行文件。
+// Discover 扫描插件目录（W3-58）：每个插件一个 `<id>@<kind>` 目录，**没有版本层、没有 manifest.json**。
+//
+// 身份来自目录名（两端定位：以 `@channel`/`@hook` 结尾，剩下整段为 id），入口来自 `entry.json`
+// （多文件/解释器插件）或目录内唯一的可执行文件（单二进制插件）。元数据靠对入口跑一次
+// `manifest` 获得，**只放内存**（Plugin.Met），不落盘——文件缓存迟早会与 exe 漂移。
 func (m *Manager) Discover() error {
 	// 重新扫描意味着插件可能已升级，静态元数据缓存（config.schema）必须失效。
 	m.ClearCache()
@@ -232,46 +240,193 @@ func (m *Manager) Discover() error {
 		}
 		return err
 	}
+	// 收集候选目录（先只读目录名与入口，不 spawn 进程），再用有界并发跑 manifest。
+	// 串行 spawn 20 个进程冷启动实测 ~1s；并发 4 个降到 ~200ms（W3-63 启动提速）。
+	type cand struct {
+		id, kind, dir string
+		cmd           Entry
+	}
+	var cands []cand
 	for _, e := range ents {
 		if !e.IsDir() {
 			continue
 		}
-		idDir := filepath.Join(m.workDir, e.Name())
-		// <id>/current 指向当前版本目录名（无则取第一个版本目录）
-		ver := ""
-		if b, err := os.ReadFile(filepath.Join(idDir, "current")); err == nil {
-			ver = strings.TrimSpace(string(b))
-		} else if vers, _ := os.ReadDir(idDir); len(vers) > 0 {
-			for _, v := range vers {
-				if v.IsDir() {
-					ver = v.Name()
-					break
-				}
+		name := e.Name()
+		// 安装半成品与升级备份不参选（都是我们自己按规则生成的）
+		if strings.HasPrefix(name, ".tmp") || strings.HasSuffix(strings.ToLower(name), ".bak.zip") {
+			continue
+		}
+		id, kind, ok := ParsePluginDirName(name)
+		if !ok {
+			// 旧布局（<id>/<ver>/ 或 <id> 目录）残留：明确报可读原因，不静默兼容（W3-58 未发版）
+			if _, err := os.Stat(filepath.Join(m.workDir, name, "current")); err == nil {
+				m.logf("%s: %v", name, errLegacyLayout) // 必须进 core.log：只写 stderr 的话现场只能看到「/core/plugins 为空」
 			}
-		}
-		if ver == "" {
 			continue
 		}
-		vdir := filepath.Join(idDir, ver)
-		mb, err := os.ReadFile(filepath.Join(vdir, "manifest.json"))
-		if err != nil {
+		dir := filepath.Join(m.workDir, name)
+		cmd, cerr := EntryOf(dir)
+		if cerr != nil {
+			m.logf("%s: %v", name, cerr)
 			continue
 		}
-		var man meta.Manifest
-		if err := json.Unmarshal(mb, &man); err != nil {
-			fmt.Fprintf(os.Stderr, "[runtime] %s manifest 解析失败: %v\n", e.Name(), err)
+		cands = append(cands, cand{id: id, kind: kind, dir: dir, cmd: cmd})
+	}
+
+	// 有界并发跑 manifest：最多 DiscoverMaxConcurrent（4）个插件进程同时在跑，
+	// 避免冷启动时 20 个进程一起 spawn 互相抢占（Windows 进程创建昂贵）。
+	sem := make(chan struct{}, DiscoverMaxConcurrent)
+	type result struct {
+		c    cand
+		man  meta.Manifest
+		err  error
+	}
+	resCh := make(chan result, len(cands))
+	var wg sync.WaitGroup
+	for _, c := range cands {
+		wg.Add(1)
+		go func(c cand) {
+			defer wg.Done()
+			sem <- struct{}{} // 获取并发配额
+			defer func() { <-sem }()
+			man, err := m.readManifest(c.dir, c.cmd)
+			resCh <- result{c: c, man: man, err: err}
+		}(c)
+	}
+	wg.Wait()
+	close(resCh)
+
+	// 按目录序（ReadDir 返回的字典序）消费结果，保证注册顺序稳定、日志顺序可读。
+	byDir := make(map[string]result, len(cands))
+	for r := range resCh {
+		byDir[r.c.dir] = r
+	}
+	for _, c := range cands {
+		r := byDir[c.dir]
+		if r.err != nil {
+			m.logf("%s: 取 manifest 失败: %v", c.id, r.err)
 			continue
 		}
-		exe := resolveExe(vdir, man.ID, man.Kind)
-		if exe == "" {
-			fmt.Fprintf(os.Stderr, "[runtime] %s/%s: 目录内无可执行文件（约定名 <id>-ext/<id>-hook/裸 id/任意 exe 均未命中），跳过\n", man.ID, ver)
+		// 目录名与自报身份必须一致，否则就是装错了/残留了别的版本
+		if r.man.ID != c.id || (r.man.Kind != "" && r.man.Kind != c.kind) {
+			m.logf("%s: 入口自报 id=%q kind=%q，与目录名不符", c.id, r.man.ID, r.man.Kind)
 			continue
 		}
-		// 备好数据根（含旧布局迁移），再注册（W3-39）
-		m.preparePluginData(e.Name(), man.ID)
-		m.Register(&Plugin{Met: man, Exe: exe, Dir: vdir, Source: "official"})
+		m.Register(&Plugin{Met: r.man, Exe: c.cmd.Exe, Args: c.cmd.Args, Dir: c.dir, Source: "official"})
 	}
 	return nil
+}
+
+// ParsePluginDirName 解析 `<id>@<kind>` 目录名（W3-58）。
+//
+// **按后缀匹配而不是按分隔符切**：渠道 ID 允许 `-`/`_`，切分必错；kind 是封闭集合，
+// 只需判断后缀即可，剩余整段就是 id。
+func ParsePluginDirName(name string) (id, kind string, ok bool) {
+	for _, k := range []string{"channel", "hook"} {
+		if rest, hit := strings.CutSuffix(name, "@"+k); hit && rest != "" {
+			return rest, k, true
+		}
+	}
+	return "", "", false
+}
+
+// entryFile 是多文件插件声明启动命令行的固定文件名（单二进制插件不需要它）。
+type entryFile struct {
+	Exe  string   `json:"exe"`  // 可执行文件/解释器路径（相对插件目录或绝对路径）
+	Args []string `json:"args"` // 透传给 exe 的前缀参数（如 ["app/main.py"]）
+}
+
+// Entry 一个插件目录的启动命令行（Exe + Args，后续由调用方追加子命令与 --data）。
+type Entry struct {
+	Exe  string
+	Args []string
+}
+
+// EntryOf 解析插件目录的启动方式（W3-58）：
+//
+//   - 有 `entry.json` → 用它的 exe/args（相对路径按插件目录解析，绝对路径原样用）；
+//   - 没有 → 目录里必须**恰好一个**可执行文件（`.tmp*`/`*.bak.zip`/`entry.json` 不参选）。
+//
+// 刻意不做“多候选猜一个”的降级：宁可报「入口不明确」也不执行一个碰巧像程序的帮助文件。
+func EntryOf(dir string) (Entry, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "entry.json"))
+	if err == nil {
+		var ef entryFile
+		if err := json.Unmarshal(b, &ef); err != nil {
+			return Entry{}, fmt.Errorf("entry.json 解析失败: %w", err)
+		}
+		if strings.TrimSpace(ef.Exe) == "" {
+			return Entry{}, fmt.Errorf("entry.json 缺 exe 字段")
+		}
+		exe := ef.Exe
+		if !filepath.IsAbs(exe) {
+			exe = filepath.Join(dir, filepath.FromSlash(exe))
+		}
+		return Entry{Exe: exe, Args: ef.Args}, nil
+	}
+	if !os.IsNotExist(err) {
+		return Entry{}, fmt.Errorf("读 entry.json 失败: %w", err)
+	}
+	cands, err := exeCandidates(dir)
+	if err != nil {
+		return Entry{}, err
+	}
+	switch len(cands) {
+	case 0:
+		return Entry{}, fmt.Errorf("目录内没有可执行文件，也没有 entry.json")
+	case 1:
+		return Entry{Exe: filepath.Join(dir, cands[0])}, nil
+	default:
+		return Entry{}, fmt.Errorf("入口不明确（找到 %d 个可执行文件 %v），多文件插件必须提供 entry.json", len(cands), cands)
+	}
+}
+
+// exeCandidates 列出插件目录根下像可执行文件的条目（忽略升级备份与安装半成品）。
+func exeCandidates(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if e.IsDir() || !isExeName(e.Name()) {
+			continue
+		}
+		out = append(out, e.Name())
+	}
+	return out, nil
+}
+
+// readManifest 对入口跑一次 `manifest` 并把结果留在内存（W3-58：安装树里不再有 manifest.json）。
+//
+// 加短超时与输出上限：插件卡死或疯狂输出不能拖垮 core 启动；失败即跳过该插件并报可读原因。
+func (m *Manager) readManifest(dir string, cmd Entry) (meta.Manifest, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), ManifestTimeout)
+	defer cancel()
+	args := append(append([]string{}, cmd.Args...), "manifest")
+	c := exec.CommandContext(ctx, cmd.Exe, args...)
+	c.Dir = dir
+	c.Env = append(os.Environ(), "WW3_DATA="+m.dataDir)
+	out, err := c.Output()
+	if err != nil {
+		return meta.Manifest{}, fmt.Errorf("执行 %s manifest 失败: %w", filepath.Base(cmd.Exe), err)
+	}
+	var man meta.Manifest
+	if err := json.Unmarshal(out, &man); err != nil {
+		return meta.Manifest{}, fmt.Errorf("manifest 输出不是合法 JSON（前 200 字节: %s）: %w", head(out, 200), err)
+	}
+	if man.ID == "" {
+		return meta.Manifest{}, fmt.Errorf("manifest 缺 id")
+	}
+	return man, nil
+}
+
+// head 取前 n 字节用于报错（避免把整份输出贴进日志）。
+func head(b []byte, n int) string {
+	if len(b) > n {
+		b = b[:n]
+	}
+	return string(b)
 }
 
 // resolveExe 定插件可执行文件。可执行文件名是**建议性约定**（W3-25），不是强契约：
@@ -427,9 +582,21 @@ func (m *Manager) call(ctx context.Context, group, pluginID, method string, para
 		// 命令是裸名（W3-21）：<exe> call --data <插件根目录>。
 		// --data 必须显式传：插件据此定位 <data>/{auths,logs,stat}；
 		// 不传则退回 exe 目录，而 exe 在版本目录里，升级一次凭据就“消失”。
-		Args: []string{plugin.ModeCall, "--data", m.PluginDataDir(pluginID)},
-		Env:  []string{"WW3_DATA=" + m.PluginDataDir(pluginID)},
+		// Args 前缀来自 entry.json（多文件/解释器插件），后面才是子命令与 --data。
+		Args: append(append([]string{}, p.Args...), plugin.ModeCall, "--data", m.PluginDataDir(pluginID)),
+		Env:  append([]string{"WW3_DATA=" + m.PluginDataDir(pluginID)}, traceEnv()...),
 	}, method, params, cb)
+}
+
+// traceEnv 把「本进程开启了请求/响应落盘」显式传给插件子进程（W3-59）。
+//
+// 环境变量本来就会被 exec 继承，但显式再塞一次成本为零，且不受调用方自定义
+// Env 覆盖的影响——`--trace` 是契约级调试开关，要求一次开启、全链生效。
+func traceEnv() []string {
+	if cli.TraceEnabled() {
+		return []string{"WW3_TRACE=1"}
+	}
+	return nil
 }
 
 // gapBefore 若距上次调用不足 BatchGap 则等待（可被 ctx 取消）。key 是分组键（渠道实例 ID）。

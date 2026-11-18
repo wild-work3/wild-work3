@@ -162,15 +162,17 @@ func TestListenForcedLoopback(t *testing.T) {
 	}
 }
 
-// coreDataDirs 返回 (core 运行数据目录 <root>/core, 数据根 <root>)。
+// coreDataDirs 返回 (数据根, 数据根)。
+//
+// W3-58：core 与所有插件共用同一个数据根，`config.json` 就在这个目录下
+// （不再有 <root>/core 这一层，也不再靠父目录反推配置文件）。
 func coreDataDirs(t *testing.T) (dir, root string) {
 	t.Helper()
 	root = t.TempDir()
-	dir = filepath.Join(root, "core")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	return dir, root
+	return root, root
 }
 
 // writeCoreSection 直接写统一配置文件里的 core 段（不经旧 core.json）。

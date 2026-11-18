@@ -122,14 +122,11 @@ type Store struct {
 
 // Open 加载（或创建默认）配置。
 //
-// dataDir 是 core 的运行数据目录（<data>/core，stat/pool-state/logs 都在这），
-// 统一配置文件在上层数据根（<data>/config.json）。
-//
-// 旧布局（gateway.json / core/core.json）的搬运已删除（W3-37 定案 4：ww3 未发布过任何版本，
-// 除 auths/ 凭据格式外无向前兼容义务）。
+// W3-58：core 与所有插件共用同一个数据根（= gateway 的 `--data`），
+// 统一配置文件就是 `<data>/config.json`，不再按「core 数据目录的父目录」反推。
+// 旧布局（gateway.json / core/core.json / <data>/core）的搬运已整体删除（W3-58：不做迁移）。
 func Open(dataDir string) (*Store, error) {
-	root := filepath.Dir(filepath.Clean(dataDir))
-	return openFile(appconfig.OpenData(root))
+	return openFile(appconfig.OpenData(dataDir))
 }
 
 // OpenFile 从指定统一配置文件加载 core 段。

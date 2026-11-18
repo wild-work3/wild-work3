@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 )
 
@@ -56,10 +57,13 @@ func gatewayURL(addr string) string {
 	return "http://" + net.JoinHostPort(host, port) + "/"
 }
 
-// uiHandler 提供 Web UI：/ 返回 index.html，其余按路径取静态文件。
+// uiHandler 提供 Web UI：/ui/ 返回 index.html，其余按路径取静态文件。
 //
-// 路径由 http.FileServer 在 embed.FS 内自己解析（不可能越到磁盘目录），未命中就是 404；
-// /api/* 在 ServeMux 上是更具体的模式，不会被这里的 "/" 吞掉。
+// 路径由 http.FileServer 在 embed.FS 内自己解析（不可能越到磁盘目录），未命中就是 404。
+// /api/* 在 ServeMux 上是更具体的模式，不会被这里吞掉。
+//
+// 不再做错端口防呆：UI 现在挂在 /ui/*，直连 core 端口时浏览器不会渲染完整面板（宿主在 gateway），
+// 保留此 handler 只为 core 页面资源可被 gateway 反代。
 func uiHandler() http.Handler {
 	sub, err := fs.Sub(webFS, "web")
 	if err != nil {
@@ -70,17 +74,22 @@ func uiHandler() http.Handler {
 	}
 	files := http.FileServer(http.FS(sub))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 错端口防呆（真踩过）：浏览器直接打开 core 端口时，静态资产照样取得到、面板完整渲染，
-		// 但 /gw/* 与 /core/* 在 core 上全是 404 → 前端每条请求都「请求失败」，看着像后端全挂。
-		// 这里在入口就把「走错端口」讲清楚，而不是让人去猜。
-		// 只拦入口页：/app.js、/style.css 等照旧放行（提示页不引用它们）。
-		if p := r.URL.Path; (p == "/" || p == "/index.html") && r.Header.Get(upstreamHdr) == "" {
-			if gw := gatewayURL(gatewayListen()); gw != "" {
-				writeWrongPort(w, r, gw)
+		// uiHandler 挂在 /ui/ 前缀下（api.Handler 里 mux.Handle("/ui/", uiHandler())），
+		// FileServer 要看到剥前缀后的相对路径，否则会去找 /ui/index.html 并 301。
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = strings.TrimPrefix(r.URL.Path, "/ui")
+		if r2.URL.Path == "" || r2.URL.Path == "/" || r2.URL.Path == "/index.html" {
+			// index.html 直接回 200（FileServer 对 /index.html 会 301 到目录，iframe 带 hash 时多一次重定向）
+			b, err := fs.ReadFile(sub, "index.html")
+			if err != nil {
+				http.Error(w, "Web UI 资产未嵌入: "+err.Error(), http.StatusInternalServerError)
 				return
 			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write(b)
+			return
 		}
-		files.ServeHTTP(w, r)
+		files.ServeHTTP(w, r2)
 	})
 }
 

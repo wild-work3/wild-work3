@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strconv"
 	"strings"
@@ -86,10 +87,13 @@ type PluginView struct {
 
 // FeeModel 费率条目；未上报为 null（不臆造）。
 type FeeModel struct {
-	ID      string   `json:"id"`
-	Input   *float64 `json:"input"`
-	Output  *float64 `json:"output"`
-	Context *int     `json:"context"`
+	ID        string   `json:"id"`
+	Input     *float64 `json:"input"`
+	Output    *float64 `json:"output"`
+	Context   *int     `json:"context"`
+	MaxTokens *int     `json:"max_tokens,omitempty"`
+	// Capabilities 模型能力标记（图像/思考/工具，与 /v1/models 同源；未声明不置 true）。
+	Capabilities *meta.Capabilities2 `json:"capabilities,omitempty"`
 	// 思考档位（W3-32，与旧版 dev feesModelRow.reasoning_efforts 同口径）：
 	// 上游目录**显式声明**才输出，未声明则省略（前端不展示，不编造）。
 	Efforts []string `json:"efforts,omitempty"`
@@ -97,6 +101,13 @@ type FeeModel struct {
 	DefaultEffort string `json:"default_effort,omitempty"`
 	// CanDisableThinking 思考能否真正关闭；nil = 未声明（假关 / 不可关时为 false）。
 	CanDisableThinking *bool `json:"can_disable_thinking,omitempty"`
+	// 倍率（W3-60 二轮对齐旧版 feeModelRow：priced/free/rate/note/color）。
+	// Priced=false 表示上游目录无倍率 → 前端显 unknown，绝不当免费。
+	Rate   *float64 `json:"rate,omitempty"`
+	Priced bool     `json:"priced,omitempty"`
+	Free   bool     `json:"free,omitempty"`
+	Note   string   `json:"note,omitempty"`
+	Color  string   `json:"color,omitempty"`
 }
 
 // FeeChannel 渠道费率。
@@ -104,6 +115,8 @@ type FeeChannel struct {
 	Channel string     `json:"channel"`
 	Name    string     `json:"name"`
 	Models  []FeeModel `json:"models"`
+	// Fetched 渠道模型明细的落盘/拉取时间（旧版 cached_at 同义；空 = 从未拉到）。
+	Fetched string `json:"fetched,omitempty"`
 }
 
 // channels 构造渠道视图列表。
@@ -246,27 +259,45 @@ func (s *Server) pluginViews() []PluginView {
 func (s *Server) feesView(ctx context.Context) []FeeChannel {
 	cfg := s.Store.Get()
 	out := make([]FeeChannel, 0, len(cfg.Channels))
-	for _, ch := range cfg.Channels {
+	for i := range cfg.Channels {
+		ch := cfg.Channels[i]
 		if s.RT.Plugin(ch.PluginID) == nil {
 			continue
 		}
-		models := make([]FeeModel, 0, len(ch.Models))
-		// 档位明细优先读缓存，未命中现拉一次（失败退化为「未声明」，不影响费率表渲染）
-		infos := s.modelInfosOfChannel(ctx, ch)
+		// 面板秒开（对齐旧版 FeesInfo）：只用缓存（内存→落盘），**永不阻塞等上游**。
+		// 缓存冷/偏旧 → 立即返回并另起后台刷新（下下次请求看到新值）；拿不到就退化仅 ID。
+		infos, fetched := s.feesInfos(ch)
 		byID := make(map[string]meta.ModelInfo, len(infos))
 		for _, mi := range infos {
 			byID[mi.ID] = mi
 		}
+		models := make([]FeeModel, 0, len(ch.Models))
 		for _, m := range ch.Models {
 			fm := FeeModel{ID: m}
 			if mi, ok := byID[m]; ok {
+				fm.Input = mi.InputPrice
+				fm.Output = mi.OutputPrice
+				fm.Context = mi.Context
+				fm.MaxTokens = mi.MaxTokens
+				fm.Capabilities = &mi.Capabilities
 				fm.Efforts = meta.CleanEfforts(mi.Efforts)
 				fm.DefaultEffort = mi.DefaultEffort
 				fm.CanDisableThinking = mi.CanDisableThinking
+				if p := mi.Pricing; p != nil {
+					fm.Priced = p.Priced()
+					fm.Free = p.Free()
+					fm.Rate = &p.Rate
+					fm.Note = p.Note
+					fm.Color = p.Color
+				}
 			}
 			models = append(models, fm)
 		}
-		out = append(out, FeeChannel{Channel: ch.ID, Name: ch.DisplayName, Models: models})
+		fc := FeeChannel{Channel: ch.ID, Name: ch.DisplayName, Models: models}
+		if !fetched.IsZero() {
+			fc.Fetched = fetched.Format("01-02 15:04")
+		}
+		out = append(out, fc)
 	}
 	return out
 }
@@ -279,8 +310,19 @@ type usageAgg struct {
 	Earn      *float64
 	CacheRate *float64
 	ByChannel []usageByChannel
+	ByDay     []usageByDay // 按日 token 折线数据（旧版 token.by_day：{day, by_channel}）
 	ByModel   []usageByModel
 }
+
+// usageByDay 按日×渠道 token（曲线图多线）。day 形如 "09-21"（旧版 fmtDay 同口径）。
+// by_channel 只含 token>0 的渠道日值，键为首字母渠道前缀（展示用，同 ByChannel.Name 来源）。
+type usageByDay struct {
+	Day       string          `json:"day"`
+	ByChannel map[string]*int `json:"by_channel"`
+}
+
+// usageByDay fetch 内部聚合用：按日×渠道需保留原始 ChannelID 到展示名的映射，
+// Day 字典另算，故把排序后输出的形状放在上面，这里只定义聚合中间形态。
 
 type usageByChannel struct {
 	Channel string   `json:"channel"`
@@ -296,18 +338,38 @@ type usageByModel struct {
 	Tokens   int      `json:"tokens"`
 	Requests int      `json:"requests"`
 	Spend    *float64 `json:"spend"`
+	// 缓存维度（旧版模型表「缓存」列）：CachedTokens 只累计「上报了缓存维度」的请求，
+	// CachePrompt 是同一批请求的 prompt token 合计（分母）；ratio = Cached/CachePrompt。
+	CachedTokens int `json:"cached_tokens"`
+	CachePrompt  int `json:"cache_prompt"`
 }
 
 // usageView 聚合 stat 记账的用量 + 积分流水。
-func (s *Server) usageView(days int) usageAgg {
-	recs := s.Stat.QueryUsage(days)
+// offset 把窗口整体后移（offset=1 且 days=1 即「昨日」）：窗口 = [今-offset-days+1, 今-offset]。
+func (s *Server) usageView(days, offset int) usageAgg {
+	recs := s.Stat.QueryUsage(days + offset) // 多读 offset 天再在内存里裁剪
+	// 窗口日期集合：昨天在窗口内（旧版 usageAxisKeys 同口径，固定整窗刻度）
+	win := map[string]bool{}
+	for i := offset; i < offset+days; i++ {
+		win[time.Now().AddDate(0, 0, -i).Format("2006-01-02")] = true
+	}
 	agg := usageAgg{ByChannel: []usageByChannel{}, ByModel: []usageByModel{}} // 空时必须是 []，前端 .map 不能收 null
+	// 渠道名解析（by_day 折线在聚合循环里也要用，故提前到循环前）
+	names := map[string]string{}
+	for _, ch := range s.Store.Get().Channels {
+		names[ch.ID] = ch.DisplayName
+	}
 	var cached, covPrompt int
 	byCh := map[string]int{}
 	type mkey struct{ model, ch string }
 	byM := map[mkey]*usageByModel{}
 	var morder []mkey
+	// 按日×渠道 token（曲线图多线）：dayKey -> channelID -> total
+	byDayCh := map[string]map[string]int{}
 	for _, x := range recs {
+		if len(x.TS) < 10 || !win[x.TS[:10]] { // 窗口外（含 offset 裁剪掉的新于窗口的记录）
+			continue
+		}
 		agg.Tokens += x.TotalTokens
 		agg.Requests++
 		if x.CachedReported { // 只累计「上报了缓存维度」的请求，未上报的整条排除（旧版 CRC 语义）
@@ -315,6 +377,13 @@ func (s *Server) usageView(days int) usageAgg {
 			covPrompt += x.PromptTokens
 		}
 		byCh[x.ChannelID] += x.TotalTokens
+		if len(x.TS) >= 10 { // 按日（把 TS 截到日期）归桶
+			dk := x.TS[:10]
+			if byDayCh[dk] == nil {
+				byDayCh[dk] = map[string]int{}
+			}
+			byDayCh[dk][x.ChannelID] += x.TotalTokens
+		}
 		if x.Model == "" {
 			continue
 		}
@@ -326,8 +395,67 @@ func (s *Server) usageView(days int) usageAgg {
 		}
 		m.Tokens += x.TotalTokens
 		m.Requests++
+		if x.CachedReported { // 模型级缓存列：同全局口径，只计上报请求
+			m.CachedTokens += x.CachedTokens
+			m.CachePrompt += x.PromptTokens
+		}
 	}
 	delete(byCh, "") // 路由失败等无渠道记录不计入渠道维度
+	// 按日折线：补全每天（含今天的 0 桶），只保留 token>0 的渠道（旧版 connectNulls 语义）。
+	// 单日窗口（今日/昨日）改按小时分桶（旧版 usageAxisKeys 口径：days=1 ⇒ 24 个小时桶），
+	// 否则曲线只有一个点，没有形状。
+	if days == 1 { // 单日窗口按小时分桶：00:00~23:00（旧版 usageAxisKeys 口径），否则曲线只有一个点
+		hourKeys := make([]string, 0, 24)
+		hourBuckets := map[string]map[string]int{}
+		for h := 0; h < 24; h++ {
+			k := fmt.Sprintf("%02d:00", h)
+			hourKeys = append(hourKeys, k)
+			hourBuckets[k] = map[string]int{}
+		}
+		for _, x := range recs { // recs 已裁剪到窗口内，按 TS[11:13] 归小时桶
+			if len(x.TS) < 13 || !win[x.TS[:10]] || x.TotalTokens <= 0 {
+				continue
+			}
+			hk := x.TS[11:13] + ":00"
+			if hourBuckets[hk] != nil {
+				hourBuckets[hk][x.ChannelID] += x.TotalTokens
+			}
+		}
+		agg.ByDay = make([]usageByDay, 0, 24)
+		for _, k := range hourKeys {
+			bc := map[string]*int{}
+			for chID, v := range hourBuckets[k] {
+				if v > 0 {
+					name := orDefault(names[chID], chID)
+					if name == "" {
+						continue
+					}
+					vv := v
+					bc[name] = &vv
+				}
+			}
+			agg.ByDay = append(agg.ByDay, usageByDay{Day: k, ByChannel: bc})
+		}
+	} else {
+		agg.ByDay = make([]usageByDay, 0, days)
+		for i := offset + days - 1; i >= offset; i-- { // 窗口整体后移 offset 天（昨日 = offset 1）
+			day := time.Now().AddDate(0, 0, -i)
+			key := day.Format("2006-01-02")
+			buckets := byDayCh[key]
+			bc := map[string]*int{}
+			for chID, v := range buckets {
+				if v > 0 {
+					name := orDefault(names[chID], chID)
+					if name == "" {
+						continue
+					}
+					vv := v // 取地址，避免闭包共享
+					bc[name] = &vv
+				}
+			}
+			agg.ByDay = append(agg.ByDay, usageByDay{Day: day.Format("01-02"), ByChannel: bc})
+		}
+	}
 	// 缓存利用率的分母必须是「上报了该维度」的请求 PT 合计（旧版 CRCov 加总口径）：
 	// 用全部 PT 会把 glm/raccoon 这类不提供 cache 字段的渠道当"命中 0"，把命中率稀释下去。
 	// covPrompt==0 → 窗口内无任何上报样本 → 前端显示「—」（null 不等于 0）。
@@ -352,11 +480,6 @@ func (s *Server) usageView(days int) usageAgg {
 	}
 	if earn > 0 {
 		agg.Earn = &earn
-	}
-	// 渠道名解析
-	names := map[string]string{}
-	for _, ch := range s.Store.Get().Channels {
-		names[ch.ID] = ch.DisplayName
 	}
 	ids := make([]string, 0, len(byCh))
 	for id := range byCh {
@@ -566,7 +689,7 @@ func (s *Server) statsView() map[string]any {
 		"channels": channels,
 		"abnormal": abnormal,
 		// 今日模型消耗榜（旧版 stats.Models；键名与 /core/usage 的 by_model 冾同）
-		"by_model": s.usageView(1).ByModel,
+		"by_model": s.usageView(1, 0).ByModel,
 		// 降级记录（旧版 stats.Fallbacks；空 = 无事件，前端隐藏区块）
 		"fallbacks": s.fallbacksView(),
 	}
@@ -605,7 +728,7 @@ var _ = config.ChannelConfig{}
 // channelStatsView 聚合各渠道插件自记统计（W3-22）。
 //
 // 渠道插件知道 core 不知道的事实：上游真实缓存命中、积分包消耗、单次耗时/首字。
-// 每个插件把 <data>/stat/stats.jsonl 汇总成 stat.Summary 经 `stats.get` 上报，
+// 每个插件把 <data>/stats/plugin@<id>@<day>.jsonl 汇总成 stat.Summary 经 `stats.get` 上报，
 // core 只做合并与口径统一（只统计 kind=chat；-1=未上报不计入分母）。
 //
 // 说明：这是**按插件**聚合（一个插件可能被多个渠道实例复用），实例级细分由插件侧

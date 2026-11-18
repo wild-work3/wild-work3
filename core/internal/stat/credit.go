@@ -59,7 +59,12 @@ type snapshots map[string][]itemSnap
 var expireLoc = time.FixedZone("UTC+8", 8*60*60)
 
 // snapshotPath 快照文件路径。
-func (l *Book) snapshotPath() string { return filepath.Join(l.dir, "credit-snapshot.json") }
+//
+// W3-58：统计目录平铺后命名统一为 `<kind>@<id>.<ext>`，快照是**跨日状态、
+// 刻意不带日期**（带上日期后再被七日保留窗口清理，下次差分会把整包存量误记成 earn）。
+func (l *Book) snapshotPath() string {
+	return filepath.Join(l.dir, "snapshot"+sep+"credit.json")
+}
 
 // loadSnapshots 读快照文件（不存在/损坏返回空表，不阻塞）。
 func (l *Book) loadSnapshots() snapshots {

@@ -13,6 +13,11 @@ import (
 	"wild-work3/main/protocol/jsonl"
 )
 
+// SyncAccountMaxConcurrent 是 SyncAccounts 阶段同时 spawn 插件 accounts.list 进程的上限。
+// 裸 wg 并发会瞬间拉起 20+ 个渠道进程（每个渠道一个 accounts.list），Windows 下进程创建
+// 昂贵且互相抢占；4 个并发既缩短启动时间，又不会把 CPU/磁盘打满（W3-63 启动提速）。
+const SyncAccountMaxConcurrent = 4
+
 // 认证（登录）转发：core 只做三件事——挑渠道、把 authflow 调用转给插件、把成功后的账号事实落库。
 //
 // 契约见 protocol/docs/AUTH_FLOW.md 与 PLUGIN_PROTOCOL §5.3：
@@ -264,9 +269,10 @@ func (s *Server) accountsSync(w http.ResponseWriter, r *http.Request) error {
 // upsert 串行做——Store.Update 是读改写，不能并发。
 func (s *Server) SyncAccounts(ctx context.Context) int {
 	type task struct {
-		ch  *config.ChannelConfig
-		res jsonl.Msg
-		err error
+		ch       *config.ChannelConfig
+		res      jsonl.Msg
+		err      error
+		reported []string // 该渠道插件实际上报的 RemoteUID 集（同步成功时非 nil）
 	}
 	tasks := make([]task, 0, len(s.Store.Get().Channels))
 	for _, ch := range s.Store.Get().Channels {
@@ -280,10 +286,15 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 		tasks = append(tasks, task{ch: ch})
 	}
 	var wg sync.WaitGroup
+	// 有界并发：最多 SyncAccountMaxConcurrent（4）个 accounts.list 进程同时在跑。
+	// 裸 wg 会瞬间拉起 20+ 个渠道进程（Windows 进程创建昂贵且互相抢占，W3-63 启动提速）。
+	sem := make(chan struct{}, SyncAccountMaxConcurrent)
 	for i := range tasks {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
+			sem <- struct{}{} // 获取并发配额
+			defer func() { <-sem }()
 			t := &tasks[i]
 			t.res, t.err = s.RT.CallGroup(ctx, t.ch.ID, t.ch.PluginID, "accounts.list",
 				map[string]any{"config": t.ch.Config})
@@ -292,7 +303,8 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 	wg.Wait()
 
 	n := 0
-	for _, t := range tasks {
+	for i := range tasks {
+		t := &tasks[i]
 		if t.err != nil {
 			continue
 		}
@@ -302,10 +314,57 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 		if json.Unmarshal(t.res.Result, &out) != nil {
 			continue
 		}
-		for i := range out.Accounts {
-			if s.upsertAccount(t.ch, &out.Accounts[i]) == nil {
+		// 记录该渠道插件实际上报的凭据标识（AuthFile 优先，与 upsertAccount 的 remote 口径一致），
+		// 用于下面清除「插件不再上报」的陈旧账号。
+		t.reported = make([]string, 0, len(out.Accounts))
+		for j := range out.Accounts {
+			remote := orDefault(out.Accounts[j].AuthFile, out.Accounts[j].UID)
+			if remote == "" {
+				continue
+			}
+			t.reported = append(t.reported, remote)
+			if s.upsertAccount(t.ch, &out.Accounts[j]) == nil {
 				n++
 			}
+		}
+	}
+	// 陈旧账号清理：插件不再上报的账号（凭据被删除/属于别的插件——共享 auths 目录
+	// 下老版本无前缀过滤时曾把全部凭据导入每个渠道）一律移除，同步即真相。
+	// 只清理「本轮 accounts.list 成功返回」的渠道；单个渠道失败不动它的账号。
+	for i := range tasks {
+		t := &tasks[i]
+		if t.reported == nil {
+			continue
+		}
+		live := make(map[string]bool, len(t.reported))
+		for _, r := range t.reported {
+			live[r] = true
+		}
+		var dead []string
+		for _, x := range s.Store.Get().Accounts {
+			if x.ChannelID == t.ch.ID && !live[x.RemoteUID] {
+				dead = append(dead, x.UID)
+			}
+		}
+		if len(dead) == 0 {
+			continue
+		}
+		for _, uid := range dead {
+			_ = s.Store.Update(func(c *config.Config) error {
+				out := c.Accounts[:0]
+				for _, x := range c.Accounts {
+					if x.UID != uid {
+						out = append(out, x)
+					}
+				}
+				c.Accounts = out
+				return nil
+			})
+			s.Pool.Remove(uid)
+		}
+		n += len(dead) // 计入变更量，让调用方能感知发生了清理
+		if s.Log != nil {
+			s.Log.Infof("同步清理陈旧账号 %d 个（渠道 %s）", len(dead), t.ch.ID)
 		}
 	}
 	return n

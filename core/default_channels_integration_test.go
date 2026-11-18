@@ -21,7 +21,7 @@ func TestDefaultChannelsDiscoverUninstallReinstall(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "core")
 	pluginsDir := filepath.Join(root, "plugins")
-	installDir := filepath.Join(pluginsDir, "workbuddy", "1.0.0")
+	installDir := filepath.Join(pluginsDir, "workbuddy@channel")
 	manifest := meta.Manifest{
 		ID: "workbuddy", Name: "WorkBuddy", Version: "1.0.0", Kind: "channel",
 		DefaultChannels: []meta.DefaultChannel{
@@ -29,6 +29,8 @@ func TestDefaultChannelsDiscoverUninstallReinstall(t *testing.T) {
 			{ID: "workbuddy-team", Name: "Team", Config: map[string]any{"region": "team"}},
 		},
 	}
+	// W3-58：安装目录是 `<id>@<kind>/`，元数据不落盘，而是启动时对入口跑一次 `manifest`。
+	// 夹具是一个只回 manifest 的最小外壳（仅测试用，不碰真实上游）。
 	install := func() {
 		t.Helper()
 		if err := os.MkdirAll(installDir, 0o755); err != nil {
@@ -38,11 +40,7 @@ func TestDefaultChannelsDiscoverUninstallReinstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(installDir, "manifest.json"), b, 0o644); err != nil {
-			t.Fatal(err)
-		}
-		// Discovery requires a binary; this inert fixture must never be run.
-		if err := os.WriteFile(filepath.Join(installDir, "workbuddy-ext"), []byte("not an executable"), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(installDir, "workbuddy.cmd"), []byte("@echo off\r\necho "+string(b)+"\r\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -164,7 +162,7 @@ func TestDefaultChannelsDiscoverUninstallReinstall(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(filepath.Join(pluginsDir, "workbuddy")); err != nil {
+	if err := os.RemoveAll(installDir); err != nil {
 		t.Fatal(err)
 	}
 	uninstalled := start() // fresh runtime simulates a core restart after gateway uninstall

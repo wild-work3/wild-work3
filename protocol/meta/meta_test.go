@@ -85,3 +85,51 @@ func TestModelInfoEffortsMarshal(t *testing.T) {
 		t.Fatalf("CanDisableThinking=false 必须能往返（nil 会被当成未声明）：%v", back.CanDisableThinking)
 	}
 }
+
+// UI 声明的合法性（entry 相对路径）与 Manifest 序列化（无 UI 时字段消失）。
+func TestManifestUI(t *testing.T) {
+	// 无 UI：字段不出现（omitempty）
+	raw, err := json.Marshal(Manifest{ID: "x", Kind: "channel"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := m["ui"]; ok {
+		t.Fatalf("未声明 UI 时不该输出 ui 字段：%s", raw)
+	}
+
+	// 有 UI：能往返
+	man := Manifest{ID: "myplugin", Kind: "hook", UI: &UI{
+		Main:     []Slot{{ID: "home", Title: "我的插件", Entry: "ui/index.html"}},
+		Settings: []Slot{{ID: "opts", Title: "设置", Entry: "settings.html"}},
+	}}
+	raw, err = json.Marshal(man)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var back Manifest
+	if err := json.Unmarshal(raw, &back); err != nil {
+		t.Fatal(err)
+	}
+	if !back.UI.HasAny() || len(back.UI.Main) != 1 || back.UI.Main[0].Entry != "ui/index.html" {
+		t.Fatalf("UI 未正确往返：%+v", back.UI)
+	}
+}
+
+func TestValidEntry(t *testing.T) {
+	valid := []string{"index.html", "ui/index.html", "settings.html", "a/b/c.js", "x.html"}
+	for _, e := range valid {
+		if !ValidEntry(e) {
+			t.Fatalf("ValidEntry(%q) 应合法", e)
+		}
+	}
+	invalid := []string{"", "/index.html", "../x.html", "a/../b.html", "a//b", "a\\b", "x.html?a=1", "x.html#f", "http://x", "./x.html", "a/./b"}
+	for _, e := range invalid {
+		if ValidEntry(e) {
+			t.Fatalf("ValidEntry(%q) 应非法", e)
+		}
+	}
+}

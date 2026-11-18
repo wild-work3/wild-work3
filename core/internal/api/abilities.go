@@ -52,41 +52,61 @@ func (s *Server) abilityCall(w http.ResponseWriter, r *http.Request, method, vir
 			return errf("请求体不是合法 JSON: %v", err)
 		}
 	}
-	ch := s.Store.Channel(req.ChannelID)
+	res, err := s.abilityExec(r.Context(), method, virtualModel, req.ChannelID, req.UID, req.Params)
+	if err != nil {
+		return err
+	}
+	writeJSON(w, json.RawMessage(res))
+	return nil
+}
+
+// AbilityExec 是 abilityExec 的导出包装（供 main 包里的 IPC handler 复用）。
+func (s *Server) AbilityExec(ctx context.Context, method, virtualModel, channelID, uid string, params json.RawMessage) (json.RawMessage, error) {
+	return s.abilityExec(ctx, method, virtualModel, channelID, uid, params)
+}
+
+// abilityExec 是两条能力的真正执行体：解析后的 channelID/uid/params → 校验 → RT.Call → 冷却/错误映射。
+//
+// 抽出来是因为它同时被两类调用方复用：
+//   - HTTP 管理面（/api/systemone、/api/images/generate）——供前端经 gateway 反代使用；
+//   - stdio IPC（systemone.decide、images.generate）——供 gateway 内部调用（不再绕 HTTP 回环）。
+//
+// 返回 (result 原始 JSON, error)。error 语义：非 nil 表示要回 errkind 错误给调用方；
+// result 是插件写回的 result 帧（业务成功或业务失败都在这里，由调用方按 errkind 映射）。
+func (s *Server) abilityExec(ctx context.Context, method, virtualModel, channelID, uid string, params json.RawMessage) (json.RawMessage, error) {
+	ch := s.Store.Channel(channelID)
 	if ch == nil {
-		writeErr(w, http.StatusNotFound, fmt.Sprintf("渠道不存在: %s", req.ChannelID))
-		return nil
+		return nil, &abilityErr{code: http.StatusNotFound, kind: errkind.NotFound, scope: errkind.ScopeChannel,
+			msg: fmt.Sprintf("渠道不存在: %s", channelID)}
 	}
 	if !ch.Enabled {
-		writeErr(w, http.StatusConflict, fmt.Sprintf("渠道已停用: %s", req.ChannelID))
-		return nil
+		return nil, &abilityErr{code: http.StatusConflict, kind: errkind.ModelBlocked, scope: errkind.ScopeChannel,
+			msg: fmt.Sprintf("渠道已停用: %s", channelID)}
 	}
 	// 能力声明为准：未声明 → not_supported（不冷却、不换号、不罚号）
 	if !s.hasCap(ch.PluginID, method) {
-		writeAbilityErr(w, errkind.NotSupported, errkind.ScopeChannel,
-			fmt.Sprintf("渠道 %s 不支持 %s", ch.DisplayName, abilityName(method)))
-		return nil
+		return nil, &abilityErr{code: http.StatusNotImplemented, kind: errkind.NotSupported, scope: errkind.ScopeChannel,
+			msg: fmt.Sprintf("渠道 %s 不支持 %s", ch.DisplayName, abilityName(method))}
 	}
 	// 账号 UID：入参给的即插件侧 RemoteUID（W3-19：只有 core 内部主键才掺渠道 ID）。
-	uid := req.UID
-	params := map[string]any{"config": ch.Config}
+	callParams := map[string]any{"config": ch.Config}
 	if uid != "" {
-		params["uid"] = uid
+		callParams["uid"] = uid
 	}
 	// 业务参数原样透传（state/questions/prompt/images/… 由插件本地严格校验，W3-30）
-	if len(req.Params) > 0 {
+	if len(params) > 0 {
 		var extra map[string]json.RawMessage
-		if err := json.Unmarshal(req.Params, &extra); err == nil {
+		if err := json.Unmarshal(params, &extra); err == nil {
 			for k, v := range extra {
-				params[k] = v
+				callParams[k] = v
 			}
 		}
 	}
 	// 长超时：生图 12~22s、决策 10s+，不能用控制面 DefaultTimeout=30s（W3-30 §5.8）。
 	// runtime.call 只在 ctx **无** deadline 时才套默认值，故这里显式给对话级超时。
-	ctx, cancel := context.WithTimeout(r.Context(), runtime.ChatTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, runtime.ChatTimeout)
 	defer cancel()
-	res, err := s.RT.Call(ctx, ch.PluginID, method, params)
+	res, err := s.RT.Call(callCtx, ch.PluginID, method, callParams)
 	if err != nil {
 		k := rpc.KindOf(err)
 		// 失败按 kind 写冷却：虚拟模型键只用于流水/冷却归因，不进 models.list（W3-30）
@@ -101,12 +121,45 @@ func (s *Server) abilityCall(w http.ResponseWriter, r *http.Request, method, vir
 			}
 		}
 		Logf("%s 失败（渠道 %s）: %v", abilityName(method), ch.ID, err)
-		writeAbilityErr(w, k, errkind.ScopeChannel, rpc.MessageOf(err))
-		return nil
+		code := http.StatusBadGateway
+		if k == errkind.NotSupported {
+			code = http.StatusNotImplemented
+		}
+		return nil, &abilityErr{code: code, kind: errkind.Kind(k), scope: errkind.ScopeChannel, msg: rpc.MessageOf(err)}
 	}
-	writeJSON(w, json.RawMessage(res.Result))
-	return nil
+	return res.Result, nil
 }
+
+// abilityErr 是 abilityExec 返回的业务错误（带 HTTP 状态码，供两类调用方映射）。
+type abilityErr struct {
+	code  int
+	kind  errkind.Kind
+	scope errkind.Scope
+	msg   string
+}
+
+func (e *abilityErr) Error() string { return e.msg }
+
+// AbilityErr 是 abilityErr 的导出形态（供 main 包的 IPC handler 读取 kind/scope/msg）。
+type AbilityErr struct {
+	Code  int
+	Kind  errkind.Kind
+	Scope errkind.Scope
+	Msg   string
+}
+
+func (e *AbilityErr) Error() string { return e.Msg }
+
+// asAbilityErr 把内部 abilityErr 转成导出形态。
+func asAbilityErr(e error) (*AbilityErr, bool) {
+	if ae, ok := e.(*abilityErr); ok {
+		return &AbilityErr{Code: ae.code, Kind: ae.kind, Scope: ae.scope, Msg: ae.msg}, true
+	}
+	return nil, false
+}
+
+// AsAbilityErr 把 abilityExec 返回的错误转成导出形态（供 main 包的 IPC handler 读取 kind/scope/msg）。
+func AsAbilityErr(e error) (*AbilityErr, bool) { return asAbilityErr(e) }
 
 // abilityName 取能力的中文名（错误文案与日志共用）。
 func abilityName(method string) string {

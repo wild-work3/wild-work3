@@ -149,10 +149,7 @@ func TestRenameChannelOnlyRecentDays(t *testing.T) {
 	}
 	defer b.Close()
 	oldDay := time.Now().AddDate(0, 0, -30)
-	p := b.channelFile(subUsage, oldDay, "old")
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		t.Fatal(err)
-	}
+	p := b.dayFile(fileUsage, oldDay, "old", ".jsonl")
 	if err := os.WriteFile(p, []byte(`{"ts":"x","model":"m"}`+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +157,7 @@ func TestRenameChannelOnlyRecentDays(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(p); err != nil {
-		t.Errorf("窗口外的日目录不应被改名（留给 cleanupDays）: %v", err)
+		t.Errorf("窗口外的流水文件不应被改名（留给 cleanupDays）: %v", err)
 	}
 }
 

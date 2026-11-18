@@ -448,7 +448,7 @@ func (m *Manager) spec(p *Plugin) plugin.Spec {
 	dir := m.PluginDataDir(p.Met.ID)
 	return plugin.Spec{
 		Exe:  p.Exe,
-		Args: []string{plugin.ModeCall, "--data", dir},
-		Env:  []string{"WW3_DATA=" + dir},
+		Args: append(append([]string{}, p.Args...), plugin.ModeCall, "--data", dir),
+		Env:  append([]string{"WW3_DATA=" + dir}, traceEnv()...),
 	}
 }

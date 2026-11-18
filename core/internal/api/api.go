@@ -19,6 +19,7 @@ import (
 	"wild-work3/main/core/internal/route"
 	"wild-work3/main/core/internal/runtime"
 	"wild-work3/main/core/internal/stat"
+	"wild-work3/main/protocol/cli"
 	"wild-work3/main/protocol/meta"
 )
 
@@ -30,6 +31,9 @@ type Server struct {
 	Stat   *stat.Book
 	Router *route.Router
 	Ver    map[string]string
+	Log    *cli.Logger // 可选：账号同步等运行事件落 core 日志（nil 时不记）
+	// DataDir core 数据根（安装根/data）。供模型明细落盘缓存（W3-60 第二轮：费率页提速）。
+	DataDir string
 
 	// fbMu/fbRing 降级记录环形缓冲（旧版 stats.Fallbacks，上限 200 条，最新在前）。
 	// 纯内存：降级是当日运维事件，跨重启保留意义不大，且落盘会与 stat 记账口径重叠。
@@ -90,6 +94,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/config", s.route(s.configAll))
 	mux.HandleFunc("/api/config/rules", s.route(s.rulesView))
 	mux.HandleFunc("/api/plugins", s.get(s.plugins))
+	// UI 平台化：供 gateway 直接拉取（不经 /core 反代）的插件 Web 启动快照。
+	// 内含 exe/args（绝对路径/解释器参数），只应经本机回环被 gateway 消费，绝不给浏览器。
+	mux.HandleFunc("/api/plugins/web", s.get(s.pluginWebSpecs))
+	// core 作为 UI 组件上报自己的标签（主面板 4 个 + 设置 1 个），供 gateway 宿主渲染导航。
+	mux.HandleFunc("/api/ui/slots", s.get(s.coreUISlots))
 	// 登录授权（authflow 契约；前端按范式决定 UI，core 只转发不认渠道）
 	mux.HandleFunc("/api/auth/methods", s.get(s.authMethods))
 	mux.HandleFunc("/api/auth/begin", s.post(s.authBegin))
@@ -100,8 +109,9 @@ func (s *Server) Handler() http.Handler {
 	// 标准可选业务能力（W3-30，非流式一次性调用；网关转/*v1/systemone、/*v1/images/*）
 	mux.HandleFunc("/api/systemone", s.post(s.systemoneDecide))
 	mux.HandleFunc("/api/images/generate", s.post(s.imagesGenerate))
-	// Web UI（W3-37 定案 1）：静态资产内嵌在 core，gateway 把未命中更具体前缀的路径透传到这里。
-	mux.Handle("/", uiHandler())
+	// Web UI（UI 平台化）：静态资产内嵌在 core，挂在 /ui/* 下；gateway 把 /core/ui/* 反代到这里。
+	// 不再挂 "/"：core 只提供 /api/*（业务）与 /ui/*（页面资源），gateway 自己提供宿主框架。
+	mux.Handle("/ui/", uiHandler())
 	return mux
 }
 
@@ -504,6 +514,7 @@ func (s *Server) probeModels(ctx context.Context, pluginID string, cfg map[strin
 	}
 	_ = json.Unmarshal(res.Result, &payload)
 	cacheModelInfos(pluginID, payload.Models)
+	persistModelCache(s.DataDir, pluginID, payload.Models)
 	return payload.Models, nil
 }
 
@@ -705,6 +716,7 @@ func (s *Server) channelModelsRefresh(w http.ResponseWriter, r *http.Request, ch
 	}
 	_ = json.Unmarshal(res.Result, &payload)
 	cacheModelInfos(ch.PluginID, payload.Models)
+	persistModelCache(s.DataDir, ch.PluginID, payload.Models)
 	ids := make([]string, 0, len(payload.Models))
 	for _, m := range payload.Models {
 		ids = append(ids, m.ID)
@@ -952,11 +964,12 @@ func pluginMessage(raw json.RawMessage) string {
 
 func (s *Server) usage(w http.ResponseWriter, r *http.Request) error {
 	days := atoiDefault(r.URL.Query().Get("days"), 7)
-	agg := s.usageView(days)
+	offset := atoiDefault(r.URL.Query().Get("offset"), 0) // 昨日 = days=1&offset=1
+	agg := s.usageView(days, offset)
 	writeJSON(w, map[string]any{
 		"tokens": agg.Tokens, "requests": agg.Requests,
 		"spend": agg.Spend, "earn": agg.Earn, "cache_ratio": agg.CacheRate,
-		"by_channel": agg.ByChannel, "by_model": agg.ByModel,
+		"by_channel": agg.ByChannel, "by_day": agg.ByDay, "by_model": agg.ByModel,
 	})
 	return nil
 }
@@ -974,7 +987,22 @@ type creditEntry struct {
 
 func (s *Server) credits(w http.ResponseWriter, r *http.Request) error {
 	days := atoiDefault(r.URL.Query().Get("days"), 7)
-	recs := s.Stat.QueryCredits(days)
+	offset := atoiDefault(r.URL.Query().Get("offset"), 0) // 昨日 = days=1&offset=1
+	recs := s.Stat.QueryCredits(days + offset)
+	// offset 裁剪：只保留窗口 [今-offset-days+1, 今-offset] 内的流水（与 usage 同口径）
+	if offset > 0 {
+		win := map[string]bool{}
+		for i := offset; i < offset+days; i++ {
+			win[time.Now().AddDate(0, 0, -i).Format("2006-01-02")] = true
+		}
+		kept := recs[:0]
+		for _, c := range recs {
+			if len(c.TS) >= 10 && win[c.TS[:10]] {
+				kept = append(kept, c)
+			}
+		}
+		recs = kept
+	}
 	out := make([]creditEntry, 0, len(recs)) // 空时必须是 []
 	for _, c := range recs {
 		amt := 0.0
@@ -1150,6 +1178,48 @@ func setLoopGuard(c *config.Config, on bool) {
 
 func (s *Server) plugins(w http.ResponseWriter, r *http.Request) error {
 	writeJSON(w, s.pluginViews())
+	return nil
+}
+
+// pluginWebSpecs 返回声明了 UI 的插件的 Web 启动快照（gateway 的 webproc 管理器消费）。
+// Discover 后的内存事实（含 entry.json 解析出的 Exe/Args）。exe/args 是绝对路径/解释器参数，
+// 属于本机敏感信息，gateway 必须从 coreBase 直连本接口，不得经 /core 反代暴露给浏览器。
+func (s *Server) pluginWebSpecs(w http.ResponseWriter, r *http.Request) error {
+	out := make([]map[string]any, 0, len(s.RT.Plugins()))
+	for _, p := range s.RT.Plugins() {
+		if !p.Met.UI.HasAny() {
+			continue
+		}
+		out = append(out, map[string]any{
+			"id":      p.Met.ID,
+			"kind":    orDefault(p.Met.Kind, "channel"),
+			"version": p.Met.Version,
+			"ui":      p.Met.UI,
+			"exe":     p.Exe,
+			"args":    p.Args,
+		})
+	}
+	writeJSON(w, out)
+	return nil
+}
+
+// coreUISlots 返回 core 作为 UI 组件上报的标签（gateway 宿主据此渲染导航）。
+//
+// core 是 gateway 之外唯一的内建组件：主面板固定 4 个（账号/用量/统计/模型），设置面板 1 个。
+// entry 是 core 自身 HTTP 根下的相对路径（挂在 /ui/*），由 gateway 拼成 /core/<entry>。
+// 顺序即展示顺序（主面板 core 4 → gateway 1 → extensions，见 AGENTS §一）。
+func (s *Server) coreUISlots(w http.ResponseWriter, r *http.Request) error {
+	writeJSON(w, map[string]any{
+		"main": []meta.Slot{
+			{ID: "accounts", Title: "账号管理", Entry: "ui/index.html#accounts"},
+			{ID: "usage", Title: "用量流水", Entry: "ui/index.html#usage"},
+			{ID: "stats", Title: "运行统计", Entry: "ui/index.html#stats"},
+			{ID: "models", Title: "模型列表", Entry: "ui/index.html#models"},
+		},
+		"settings": []meta.Slot{
+			{ID: "core", Title: "业务策略", Entry: "ui/index.html#settings"},
+		},
+	})
 	return nil
 }
 

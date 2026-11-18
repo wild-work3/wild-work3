@@ -1,15 +1,15 @@
 package stat
 
-// 渠道实例改名后的账本归属迁移（W3-45 / W3-46）。
+// 渠道实例改名后的账本归属迁移（W3-45 / W3-58 平铺布局）。
 //
-// 为什么必须迁：core 的账本（usage/credit 流水 + credit-snapshot.json）以
+// 为什么必须迁：core 的账本（usage/credit 流水 + snapshot@credit.json）以
 // `channel_id` / `account_uid` 为归属键。账号主键形如 `<remoteUID>@<channelID>`，
 // 无凭据渠道的虚拟账号则直接等于渠道 ID。渠道实例改名后若只改 config.json，
 // 历史用量会挂在一个**已不存在**的渠道 ID 上——面板按渠道聚合时冒出幽灵渠道；
 // 积分差分更糟：快照键变了，下次刷新会把整包存量重记一次 earn，账目直接翻倍。
 //
-// W3-46 起归属落在**文件名**上（`<prefix>/<day>/<channel>.jsonl`），所以改名
-// 就是每个日目录里一次 rename(2)：不解析行内容、不重新序列化，事实源字节零改动。
+// W3-58 起归属落在**文件名**上（`<kind>@<channelID>@<day>.jsonl`），所以改名
+// 就是一次 rename(2)：不解析行内容、不重新序列化，事实源字节零改动。
 // 行内仍要改的只有一处——`account_uid` 里的 `@oldID` 后缀（账号主键含渠道 ID），
 // 那是行内字段，只能重写；为保持"只改必须改的字节"，这里做**字节级后缀替换**。
 
@@ -24,7 +24,7 @@ import (
 
 // RenameChannel 把账本里 oldID 的归属整体迁到 newID（幂等；oldID==newID 直接返回）。
 //
-// 顺序：流水文件改名（快、不碰内容）→ 行内 account_uid 后缀改写 → 快照键迁移。
+// 顺序：流水文件改名（快、不碰内容）→ 行内 account_uid 后缀改写 → 失败日志改写 → 快照键迁移。
 // 不再需要「先关句柄」：本实现不持句柄（见 Book 注释），Windows 不会挡住 rename。
 func (l *Book) RenameChannel(oldID, newID string) error {
 	if oldID == "" || newID == "" || oldID == newID {
@@ -42,55 +42,78 @@ func (l *Book) RenameChannel(oldID, newID string) error {
 // renameChannelFiles 把 [近 keepDays 天] 内 oldID 的流水文件改名为 newID，
 // 并改写这些文件里 account_uid 的 `@oldID` 后缀。
 //
-// 只处理保留窗口内的文件：更早的目录启动时会被 cleanupDays 删掉，改名它们
+// 只处理保留窗口内的文件：更早的文件启动时会被 cleanupDays 删掉，改名它们
 // 纯属浪费（且会让「改名耗时」随历史线性增长）。
 func (l *Book) renameChannelFiles(oldID, newID string) error {
-	cutoff := time.Now().AddDate(0, 0, -keepDays)
-	for _, prefix := range []string{subUsage, subCredit} {
-		for _, day := range daysInRange(cutoff, time.Now()) {
-			dir := filepath.Join(l.dir, prefix, day)
-			src := filepath.Join(dir, oldID+".jsonl")
-			if _, err := os.Stat(src); err != nil {
-				continue // 该渠道这天没有流水，正常
-			}
-			// 先改行内 account_uid（仍需打开旧文件），再改名
-			if err := rewriteJSONL(src, func(line []byte) []byte {
-				return remapLedgerLine(line, oldID, newID)
-			}); err != nil {
-				return err
-			}
-			dst := filepath.Join(dir, newID+".jsonl")
-			if _, err := os.Stat(dst); err == nil {
-				// 目标已存在（改名成同前缀的旧实例）：合并追加，避免覆盖丢账
-				if err := appendFile(dst, src); err != nil {
-					return err
-				}
-				_ = os.Remove(src)
-				continue
-			}
-			if err := os.Rename(src, dst); err != nil {
-				return err
+	cutoff := time.Now().AddDate(0, 0, -keepDays).Format(dayLayout)
+	ents, err := os.ReadDir(l.dir)
+	if err != nil {
+		return nil // 目录还不存在：没有流水可迁
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		// 失败日志不带渠道段，归属在行内；单独在下面统一扫一遍
+		if _, ok := parseDayFile(fileFail, name); ok {
+			continue
+		}
+		var kind string
+		for _, k := range []string{fileUsage, fileCredit} {
+			if _, _, ok := parseChannelFile(k, name); ok {
+				kind = k
+				break
 			}
 		}
-	}
-	// 失败日志不按渠道拆文件，归属在行内 —— 改成逐日文件扫描重写（文件本身很小）
-	fdir := filepath.Join(l.dir, subFail)
-	if ents, err := os.ReadDir(fdir); err == nil {
-		for _, e := range ents {
-			if e.IsDir() || !strings.HasSuffix(e.Name(), ".jsonl") {
-				continue
-			}
-			if err := rewriteJSONL(filepath.Join(fdir, e.Name()), func(line []byte) []byte {
-				return remapLedgerLine(line, oldID, newID)
-			}); err != nil {
+		if kind == "" {
+			continue // 未识别文件不碰
+		}
+		ch, day, _ := parseChannelFile(kind, name)
+		if ch != oldID || day < cutoff {
+			continue // 不是本渠道，或已在保留窗口外
+		}
+		src := filepath.Join(l.dir, name)
+		// 先改行内 account_uid（仍需打开旧文件），再改名
+		if err := rewriteJSONL(src, func(line []byte) []byte {
+			return remapLedgerLine(line, oldID, newID)
+		}); err != nil {
+			return err
+		}
+		dstName := kind + sep + newID + sep + day + ".jsonl"
+		dst := filepath.Join(l.dir, dstName)
+		if _, err := os.Stat(dst); err == nil {
+			// 目标已存在（改名成同前缀的旧实例）：合并追加，避免覆盖丢账
+			if err := appendFile(dst, src); err != nil {
 				return err
 			}
+			_ = os.Remove(src)
+			continue
+		}
+		if err := os.Rename(src, dst); err != nil {
+			return err
+		}
+	}
+	// 失败日志不按渠道拆文件，归属在行内 —— 改成逐文件扫描重写（文件本身很小）
+	ents, _ = os.ReadDir(l.dir)
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		day, ok := parseDayFile(fileFail, e.Name())
+		if !ok || day < cutoff {
+			continue
+		}
+		if err := rewriteJSONL(filepath.Join(l.dir, e.Name()), func(line []byte) []byte {
+			return remapLedgerLine(line, oldID, newID)
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-// remapSnapshotKeys 迁移 credit-snapshot.json 的两种键：
+// remapSnapshotKeys 迁移 snapshot@credit.json 的两种键：
 //
 //	"ch/uid"  真实账号键 —— ch 段与 uid 段都要按规则改；
 //	"@ch/ch"  渠道能力键 —— 只改 ch 段（见 credit.go 的 snapChannels）。
@@ -131,7 +154,7 @@ func remapUID(uid, oldID, newID string) string {
 // 「账本是 append-only 事实源」相悖，故这里做**字节级替换**：
 //   - `account_uid`：账号主键含渠道 ID（`<remote>@<oldID>` 或虚拟账号 = oldID），必须改；
 //   - `channel_id`：usage/credit 已把它移到文件名（行内不出现），但失败日志
-//     （fail/YYYYMMDD.jsonl）仍写在行内，故也要改。
+//     （fail@YYYYMMDD.jsonl）仍写在行内，故也要改。
 func remapLedgerLine(line []byte, oldID, newID string) []byte {
 	var head struct {
 		ChannelID  string `json:"channel_id"`

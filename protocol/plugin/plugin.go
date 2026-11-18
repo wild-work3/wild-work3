@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"wild-work3/main/protocol/cli"
 	"wild-work3/main/protocol/jsonl"
 	"wild-work3/main/protocol/meta"
 	"wild-work3/main/protocol/rpc"
@@ -55,6 +56,33 @@ type Registry struct {
 	plain  map[string]Handler
 	stream map[string]StreamHandler
 	duplex map[string]DuplexHandler
+	// trace 请求/响应落盘（W3-59，可为 nil）：在**统一出口**记录 invoke 参数、
+	// 每条 emit 的事件、result 与错误。放在这里而不是每个 handler 里各写一遍，
+	// 是为了保证「所有方法、两种运行形态」都被覆盖且口径一致。
+	trace *cli.Tracer
+}
+
+// SetTrace 注入请求/响应落盘器（nil = 关闭）。插件 main 里按 WW3_TRACE 决定。
+func (r *Registry) SetTrace(t *cli.Tracer) { r.trace = t }
+
+// traceResult 记一次方法调用的结果或错误。
+func (r *Registry) traceResult(method string, res jsonl.RawMessage, e *jsonl.ErrObj) {
+	if r.trace == nil {
+		return
+	}
+	if e != nil {
+		r.trace.Error(e.Kind, e.Scope, e.Message, map[string]any{"method": method})
+		return
+	}
+	r.trace.Resp(200, nil, res, map[string]any{"method": method, "result": true})
+}
+
+// traceReq 记一次方法调用的入参。
+func (r *Registry) traceReq(method string, params jsonl.RawMessage) {
+	if r.trace == nil {
+		return
+	}
+	r.trace.Req("IPC", method, nil, params)
 }
 
 // New 创建空方法表。
@@ -129,17 +157,31 @@ func (r *Registry) dispatch(ctx context.Context, method string, params jsonl.Raw
 // 在途上限由 rpc.Server 的 sem 做背压；EOF 后等在途完成，不截断已开始的流。
 func (r *Registry) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) error {
 	s := rpc.NewServer(in, out)
+	// stdio 形态同样覆盖：入口记参数，事件在 emit 包装里记。
 	for name, f := range r.plain {
 		f := f
 		s.Handle(name, func(ctx context.Context, p jsonl.RawMessage, _ *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
-			return runGuarded(func() (jsonl.RawMessage, *jsonl.ErrObj) { return f(ctx, p) })
+			r.traceReq(name, p)
+			res, e := runGuarded(func() (jsonl.RawMessage, *jsonl.ErrObj) { return f(ctx, p) })
+			r.traceResult(name, res, e)
+			return res, e
 		})
 	}
 	for name, f := range r.stream {
 		f := f
 		s.Handle(name, func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
-			emit := Emit(func(event string, payload any) error { return ev.Event(event, payload) })
-			return runGuarded(func() (jsonl.RawMessage, *jsonl.ErrObj) { return f(ctx, p, emit) })
+			r.traceReq(name, p)
+			emit := Emit(func(event string, payload any) error {
+				if r.trace != nil {
+					if b, err := json.Marshal(payload); err == nil {
+						r.trace.Frame(event, b)
+					}
+				}
+				return ev.Event(event, payload)
+			})
+			res, e := runGuarded(func() (jsonl.RawMessage, *jsonl.ErrObj) { return f(ctx, p, emit) })
+			r.traceResult(name, res, e)
+			return res, e
 		})
 	}
 	for name, f := range r.duplex {
@@ -171,10 +213,14 @@ func (r *Registry) ServeOnce(ctx context.Context, in io.Reader, out io.Writer) e
 		if err != nil {
 			return err
 		}
+		if r.trace != nil {
+			r.trace.Frame(event, b) // 流式事件逐条落盘（排障看「上游到底回了什么」）
+		}
 		mu.Lock()
 		defer mu.Unlock()
 		return enc.Encode(&jsonl.Msg{V: 1, ID: m.ID, Op: jsonl.OpEvent, Event: event, Data: b})
 	})
+	r.traceReq(m.Method, m.Params)
 	// 双向流方法（W3-26）：同时启动一个读循环，把调用方回灌的事件送进 Stream。
 	// 必须在处理前就绪：调用方可能在 handler 还没跑起来时就开始喂上游事件。
 	var res jsonl.RawMessage
@@ -200,6 +246,13 @@ func (r *Registry) ServeOnce(ctx context.Context, in io.Reader, out io.Writer) e
 		res, e = runGuarded(func() (jsonl.RawMessage, *jsonl.ErrObj) { return r.dispatch(ctx, m.Method, m.Params, emit) })
 	}
 	ok := e == nil
+	if r.trace != nil {
+		if ok {
+			r.trace.Resp(200, nil, res, map[string]any{"method": m.Method, "result": true})
+		} else {
+			r.trace.Error(e.Kind, e.Scope, e.Message, map[string]any{"method": m.Method})
+		}
+	}
 	msg := &jsonl.Msg{V: 1, ID: m.ID, Op: jsonl.OpResult, OK: &ok}
 	if ok {
 		msg.Result = res
