@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"sort"
 	"testing"
 
@@ -39,8 +40,12 @@ func TestDefaultChannelsDiscoverUninstallReinstall(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(installDir, "workbuddy.cmd"), []byte("@echo off\r\necho "+string(b)+"\r\n"), 0o644); err != nil {
-			t.Fatal(err)
+		if runtime.GOOS == "windows" {
+			// Windows 批处理外壳（.cmd）：exec 不检查执行位
+			err = os.WriteFile(filepath.Join(installDir, "workbuddy.cmd"), []byte("@echo off\r\necho "+string(b)+"\r\n"), 0o644)
+		} else {
+			// POSIX 外壳（.sh）：isExeName 认 .sh 为入口；exec 需要 x 位，manifest JSON 不含单引号，可安全包裹
+			err = os.WriteFile(filepath.Join(installDir, "workbuddy.sh"), []byte("#!/bin/sh\necho '"+string(b)+"'\n"), 0o755)
 		}
 	}
 	start := func() *application {

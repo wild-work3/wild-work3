@@ -71,9 +71,11 @@ for t in "${STEMS[@]}"; do
   stem=${t%%:*}; pkg=${t##*:}
   exe="$stem"; [ "$GOOS_T" = "windows" ] && exe="$stem.exe"
   # gateway 的 macOS 托盘依赖 systray 的 cgo（Cocoa framework），darwin 必须原生 cgo 编译
-  # （在 macOS runner 上跑）；其余目标纯 Go，CGO_ENABLED=0 交叉编译（含 gateway 的 windows/linux）。
+  # （在 macOS runner 上跑）。显式 CGO_ENABLED=1：交叉（如 arm64 机编 amd64）时 Go 会自动禁
+  # cgo 导致 systray 的 Objective-C 实现被排除（undefined: nativeLoop），而 macOS clang 支持
+  # -arch 交叉，显式开启即可。其余目标纯 Go，CGO_ENABLED=0 交叉编译（含 gateway 的 windows/linux）。
   if [ "$stem" = "wild-work3" ] && [ "$GOOS_T" = "darwin" ]; then
-    GOOS="$GOOS_T" GOARCH="$GOARCH_T" go build "${BUILD_FLAGS[@]}" -o "$OUT/$exe" "$pkg"
+    CGO_ENABLED=1 GOOS="$GOOS_T" GOARCH="$GOARCH_T" go build "${BUILD_FLAGS[@]}" -o "$OUT/$exe" "$pkg"
   else
     CGO_ENABLED=0 GOOS="$GOOS_T" GOARCH="$GOARCH_T" go build "${BUILD_FLAGS[@]}" -o "$OUT/$exe" "$pkg"
   fi
@@ -167,7 +169,7 @@ if [ "$DO_ZIP" = 1 ]; then
   elif command -v shasum >/dev/null; then
     ( cd "$OUT" && shasum -a 256 "$pkgname" | tee "$pkgname.sha256" )
   fi
-  echo "[zip] dist/$pkgname（core + ${SAMPLES[*]}）"
+  echo "[zip] dist/$pkgname (core + ${SAMPLES[*]})"
   rm -rf "$OUT/.data" "$HELPER"
 fi
 
