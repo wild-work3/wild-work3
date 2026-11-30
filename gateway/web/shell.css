@@ -60,6 +60,20 @@ body {
 
 /* 主面板 */
 .panel { flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; }
+/* 标签条：左右箭头 + 内部横向滚动（标签超宽时切换，不换行不裁切） */
+.tabs-bar {
+  display: flex; align-items: stretch; flex: 0 0 auto;
+  background: var(--panel); border-bottom: 1px solid var(--border);
+}
+.tabs-bar .main-tabs { flex: 1 1 auto; overflow-x: auto; background: none; border-bottom: none; scrollbar-width: none; }
+.tabs-bar .main-tabs::-webkit-scrollbar { display: none; }
+.tab-arrow {
+  flex: 0 0 auto; border: none; background: none; color: var(--muted); cursor: pointer;
+  padding: 0 12px; font-size: 16px; line-height: 1; user-select: none;
+}
+.tab-arrow:hover { color: var(--text); background: var(--panel2); }
+.tab-arrow[hidden] { display: none; }
+.tab-arrow:disabled { opacity: .35; cursor: default; }
 .main-tabs {
   display: flex; gap: 4px; padding: 8px 16px 0; flex: 0 0 auto;
   background: var(--panel); border-bottom: 1px solid var(--border); overflow-x: auto;
@@ -152,3 +166,11 @@ label { display: block; margin: 8px 0; color: var(--text-2); font-size: 13px; }
 .help-content h4 { margin: 10px 0 6px; }
 .help-content .risk { color: var(--warn); }
 .help-content code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; }
+
+/* 移动端响应式：窄屏下收紧标签与箭头，箭头可点面积更紧凑。 */
+@media (max-width: 640px) {
+  .tabs-bar .tab-arrow { padding: 0 8px; font-size: 15px; }
+  .tabs-bar .main-tabs { padding-left: 8px; gap: 2px; }
+  .mtab { padding: 7px 11px; font-size: 13px; }
+  .settabs { padding-left: 8px; }
+}

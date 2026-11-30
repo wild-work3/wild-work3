@@ -15,7 +15,8 @@ function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => (
 // 提示与登录交给宿主（本页在 iframe 内，宿主才有 toast 容器与登录弹层）
 function toast(msg, kind) { parent.postMessage({ type: 'ww3-toast', msg, kind }, '*'); }
 
-const KIND_LABEL = { channel: '渠道', hook: '拦截器', main: '主程序' };
+// 插槽标签（W3-71：插件不再分类，按注册的插槽分组——与 core 面板 SLOT_LABEL 同一口径）
+const SLOT_LABEL = { model: '模型服务', hook: '拦截器', dashboard: '仪表盘', settings: '配置界面', tool: '工具', main: '主程序', plugin: '插件' };
 const OS_LABEL = { windows: 'Windows', linux: 'Linux', darwin: 'macOS', '': '通用' };
 // 单色线性图标（feather 风格），与 core 面板同一套；不用 emoji，避免风格混杂
 const SVG_PATHS = {
@@ -25,7 +26,7 @@ const SVG_PATHS = {
   external: '<path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/>',
   warn: '<path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
 };
-const KIND_ICON = { channel: 'plug', hook: 'shield', main: 'cpu' };
+const SLOT_ICON = { model: 'plug', hook: 'shield', dashboard: 'cpu', settings: 'cpu', tool: 'cpu', main: 'cpu' };
 function svgIcon(name, size = 15) {
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${SVG_PATHS[name] || ''}</svg>`;
 }
@@ -35,16 +36,36 @@ function sortPlugins(list) {
   const pin = (p) => (p.plugin_id === 'custom-api' || p.plugin_id === 'agent' ? 0 : 1);
   return (list || []).slice().sort((a, b) => pin(a) - pin(b) || (a.plugin_id < b.plugin_id ? -1 : 1));
 }
-// 渠道插件与拦截器分两节展示（两者不是一类东西，混排看不出差别）
+// 按插槽分组（W3-71）。同一插件可由能力声明注册到多个插槽；分组按「首个插槽」归位，
+// 卡片上仍列出全部插槽标签（与 core 面板 pluginGroupsHTML 同一口径）。
+function pluginSlots(p) {
+  if (Array.isArray(p.slots) && p.slots.length) return p.slots;
+  const caps = p.capabilities || {};
+  const ctl = caps.control || [], conv = caps.conversation || [];
+  const s = [];
+  if (conv.includes('chat.generate') || ctl.includes('systemone.decide') || ctl.includes('images.generate')) s.push('model');
+  if (conv.includes('hook.stream') || conv.includes('request.prepare')) s.push('hook');
+  if (s.length) return s;
+  // 主程序条目（type=main）不进商店，这里只做兜底显示
+  return p.type === 'main' ? ['main'] : ['plugin'];
+}
 function groupsHTML(list, renderCard) {
   const sorted = sortPlugins(list);
-  const chs = sorted.filter((p) => p.kind !== 'hook' && p.kind !== 'main');
-  const hooks = sorted.filter((p) => p.kind === 'hook');
-  const mains = sorted.filter((p) => p.kind === 'main');
-  const block = (title, arr) => arr.length
-    ? `<div class="pl-group-title">${title}（${arr.length}）</div><div class="pl-grid">${arr.map(renderCard).join('')}</div>`
-    : '';
-  return block('渠道插件', chs) + block('拦截器', hooks) + block('主程序', mains);
+  const order = ['model', 'hook', 'dashboard', 'settings', 'tool', 'plugin'];
+  const groups = {};
+  for (const p of sorted) {
+    const s = pluginSlots(p)[0] || 'plugin';
+    (groups[s] = groups[s] || []).push(p);
+  }
+  return order.map((s) => {
+    const arr = groups[s];
+    return arr && arr.length
+      ? `<div class="pl-group-title">${SLOT_LABEL[s] || s}（${arr.length}）</div><div class="pl-grid">${arr.map(renderCard).join('')}</div>`
+      : '';
+  }).join('');
+}
+function slotTags(p) {
+  return pluginSlots(p).map((s) => `<span class="pl-title-tag ${esc(s)}">${esc(SLOT_LABEL[s] || s)}</span>`).join('');
 }
 
 // capCount 兼容两种能力形状：注册表是 {control:[],conversation:[]}，安装视图是 []。
@@ -135,9 +156,9 @@ function cardHTML(p, withStoreActions) {
   acts.push(`<button class="btn small" data-detail="${esc(p.plugin_id)}">详情</button>`);
   return `<div class="plugin-card">
     <div class="pl-head">
-      <span class="pl-icon" style="${p.color ? 'color:' + esc(p.color) : ''}" title="${esc(KIND_LABEL[p.kind] || p.kind)}">${svgIcon(KIND_ICON[p.kind] || 'cpu')}</span>
+      <span class="pl-icon" style="${p.color ? 'color:' + esc(p.color) : ''}" title="${esc(pluginSlots(p).map((s) => SLOT_LABEL[s] || s).join('/'))}">${svgIcon(SLOT_ICON[pluginSlots(p)[0]] || 'cpu')}</span>
       <span class="pl-name" title="${esc(p.name)}">${esc(p.name)}</span>
-      <span class="pl-title-tag ${esc(p.kind || '')}">${esc(KIND_LABEL[p.kind] || p.kind || '插件')}</span>
+      ${slotTags(p)}
       ${stateChip(p)}
     </div>
     <p class="pl-desc" title="${esc(p.description)}">${esc(p.description) || '<span style="color:var(--muted)">（无描述）</span>'}</p>
@@ -230,7 +251,8 @@ function showDetail(pid) {
   $$('#detailTitle').textContent = (p.name || p.plugin_id) + '　' + (p.version && p.installed ? 'v' + p.version : '');
   const kv = [];
   kv.push(['插件 ID', `<code>${esc(p.plugin_id)}</code>`]);
-  kv.push(['类型', esc(KIND_LABEL[p.kind] || p.kind || '—')]);
+  kv.push(['插槽', esc(pluginSlots(p).map((s) => SLOT_LABEL[s] || s).join(' / ') || '—')]);
+  if (p.type) kv.push(['注册类型', esc(p.type === 'main' ? '主程序包' : '插件')]);
   kv.push(['已安装', p.installed ? `v${esc(p.version || '未知')}` : '否']);
   kv.push(['最新版', esc(p.latest || '—')]);
   kv.push(['作者', esc(p.author || '—')]);

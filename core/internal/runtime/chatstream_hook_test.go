@@ -64,7 +64,8 @@ func fakePluginMain() int {
 
 // fakePrepare 模拟声明 request.prepare 的拦截器。
 //   - WW3_FAKE_PREPARE_REJECT=1 → 返回错误（拒绝请求）
-//   - WW3_FAKE_PREPARE_CHECK_OPAQUE=1 → 断言下发的 request 里**没有**调度字段（W3-35 边界）
+//   - WW3_FAKE_PREPARE_CHECK_FULL=1 → 断言下发的 request 是**完整请求**（含 channel_config/
+//     account_uid/extra）——拦截器承接上下游原始数据，core 不得在 hook 层裁剪字段
 //   - 其余：往 messages 前插一条 system，**只回 messages 一个字段**（部分改写）——
 //     真实现侧就是这么写的（ec-hook Rust 实测只回 {messages,model}），按字段采纳契约必须容忍。
 func fakePrepare(id string, enc *jsonl.Encoder, params jsonl.RawMessage) int {
@@ -77,10 +78,10 @@ func fakePrepare(id string, enc *jsonl.Encoder, params jsonl.RawMessage) int {
 	if err := json.Unmarshal(params, &p); err != nil || p.Request == nil {
 		return fakeResult(enc, id, jsonl.Errorf("server", "request", "prepare 解析 params 失败"))
 	}
-	if os.Getenv("WW3_FAKE_PREPARE_CHECK_OPAQUE") == "1" {
+	if os.Getenv("WW3_FAKE_PREPARE_CHECK_FULL") == "1" {
 		for _, k := range []string{"channel_config", "account_uid", "extra"} {
-			if _, ok := p.Request[k]; ok {
-				return fakeResult(enc, id, jsonl.Errorf("bad_params", "request", "prepare 下发泄露了调度字段 %s", k))
+			if _, ok := p.Request[k]; !ok {
+				return fakeResult(enc, id, jsonl.Errorf("bad_params", "request", "prepare 下发丢了字段 %s（hook 应拿到完整请求）", k))
 			}
 		}
 	}
@@ -373,19 +374,23 @@ func registerPrepareHook(t *testing.T, m *Manager) {
 // TestChatStreamPrepareRewritesRequest 验 request.prepare 的核心语义：
 // ① 声明了 prepare 的 hook 在渠道调用**之前**收到 request；
 // ② 改写后的 messages 被渠道 worker 看到（渠道侧校验首条消息是否是 system）；
-// ③ 下发给 hook 的 request 不含调度字段（channel_config/account_uid/extra）——
+// ③ 下发给 hook 的 request 是**完整请求**（channel_config/account_uid/extra 都在）——
 //
-//	与 route.ruleOpaqueKeys 同一边界，hook 不得读到渠道基址/密钥与选号结果。
+//	拦截器承接上下游原始数据，core 不得在 hook 层裁剪字段（早期那条裁剪已删除）。
 func TestChatStreamPrepareRewritesRequest(t *testing.T) {
 	m := newFakeManager(t)
 	registerPrepareHook(t, m)
 	// 假渠道校验入站 messages 首条是否是 system（prepare 注入的结果）
 	t.Setenv("WW3_FAKE_EXPECT_SYSTEM", "1")
-	t.Setenv("WW3_FAKE_PREPARE_CHECK_OPAQUE", "1")
+	t.Setenv("WW3_FAKE_PREPARE_CHECK_FULL", "1")
 	t.Setenv("WW3_FAKE_N", "1")
 	t.Setenv("WW3_FAKE_GAP_MS", "0")
 
-	if _, err := m.ChatStream(context.Background(), fakeReq(), ChatOptions{
+	req := fakeReq()
+	req.AccountUID = "fake-acct"
+	req.ChannelConfig = json.RawMessage(`{"base_url":"http://127.0.0.1:1"}`)
+	req.Extra = json.RawMessage(`{"k":1}`)
+	if _, err := m.ChatStream(context.Background(), req, ChatOptions{
 		PluginID: fakeChan, ChannelID: "fake-1", Hooks: fakePrepareHookSpecs(), OnEvent: func(string, json.RawMessage) error { return nil },
 	}); err != nil {
 		t.Fatalf("ChatStream 失败（prepare 注入后渠道校验未过）: %v", err)

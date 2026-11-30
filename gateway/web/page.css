@@ -88,8 +88,11 @@ label:has(> input[type="checkbox"]) { display: flex; align-items: center; gap: 7
 .pl-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: 0 0 auto; border-radius: 6px; background: var(--primary-soft); color: var(--primary); }
 .pl-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pl-title-tag { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--panel3); color: var(--text-2); flex: 0 0 auto; }
-.pl-title-tag.channel { color: #7ec8ff; }
+.pl-title-tag.model { color: #7ec8ff; }
 .pl-title-tag.hook { color: #faad14; }
+.pl-title-tag.dashboard { color: #a78bfa; }
+.pl-title-tag.settings { color: #34d399; }
+.pl-title-tag.tool { color: #f472b6; }
 .pl-title-tag.main { color: #b9c0cd; }
 .pl-state { margin-left: auto; flex: 0 0 auto; font-size: 12px; padding: 1px 9px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); }
 .pl-state.ok { color: var(--ok); border-color: var(--ok); }

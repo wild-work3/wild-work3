@@ -23,16 +23,19 @@
 |---|---|---|
 | **gateway** `wild-work3` | 对外三协议 HTTP（Chat 为基础，Responses/Anthropic 为转换兼容）、管理鉴权、core 与插件的分发/升级/回滚、插件商店、单 origin 反代（`/v1/*` `/gw/*` `/core/*` `/ext/<id>/*`）、系统托盘 | 任何渠道业务、账号调度、直接调用渠道插件 |
 | **core** `ww3-core` | 六级模型路由、账号选择与冷却/粘性/降级/重试、插件运行时（spawn/监督/回收/并发配额）、统一用量与错误处理、Dashboard API、Web UI | 三套下游协议实现、上游登录细节 |
-| **渠道插件** `<id>-ext` | 上游认证与凭据刷新、请求/响应转换、模型发现、渠道专属业务（余额/签到） | 下游协议实现、全局调度、私自重试换号吞错 |
-| **拦截器插件** `<id>-hook` | 在主链路流式响应上做逐帧检测与改写（已落地 `response.event` 类，双向流 `hook.stream`），链式处理 | 上游具体协议 |
+| **渠道插件** `<id>-ext` | 上游认证与凭据刷新、请求/响应转换、模型发现、渠道专属业务（余额/签到）。插件本身**不分类**（W3-71 插槽制）：声明 `conversation: chat.generate` 就注册到 `model` 插槽 | 下游协议实现、全局调度、私自重试换号吞错 |
+| **拦截器插件** `<id>-hook` | 在主链路流式响应上做逐帧检测与改写（`hook.stream` 双向流）+ 可选地在渠道调用前 `request.prepare`；链式处理。声明 `conversation: hook.stream` 就注册到 `hook` 插槽 | 上游具体协议 |
 
-原则：**插件报告事实，core 执行策略**。
+> `-ext`/`-hook` 只是**命名建议**（让人一眼看出声明了什么插槽）；身份由 `manifest` 自报的 `id` 与能力声明决定，产物名任意。
+> 同一插件可同时注册多个插槽（如 `agent-hook` 同时是 hook、dashboard、tool）。
+
+核心口径：**插件报告事实，core 执行策略**；插件之间只有**插槽**关系（model / hook / dashboard / settings / tool），没有 `kind` 分类。
 
 ## 仓库结构
 
 | 目录 | 说明 |
 |---|---|
-| `protocol/` | 统一契约的 Go 实现：`jsonl`（帧）`rpc`（客户端/服务端）`plugin`（call/stdio 两形态底座）`chat`（归一化对话请求与事件）`errkind`（错误分类与可轮换性）`meta`（manifest/能力/模型/额度）`authflow`（6 种认证范式）`cli`（命令式外壳、日志脱敏、自驱动子进程）`stat`（插件自记流水） |
+| `protocol/` | 统一契约的 Go 实现：`jsonl`（帧）`rpc`（客户端/服务端）`plugin`（运行形态底座，**唯一形态 `call`**）`chat`（归一化对话请求与事件）`errkind`（错误分类与可轮换性）`meta`（manifest/插槽能力/模型/额度/工具）`authflow`（6 种认证范式）`cli`（命令式外壳、日志脱敏、自驱动子进程、serve 底座）`stat`（插件自记流水） |
 | `gateway/` | 二进制 `wild-work3`：`internal/{v1,gw,ipc,proxy,registry,store,tray}` |
 | `core/` | 二进制 `ww3-core`：`internal/{api,config,pool,route,runtime,scheduler,stat}`，`internal/api/web/` 为 Web UI（`//go:embed`） |
 | `custom-api-ext/` | 官方渠道样板：自定义 OpenAI 兼容端点（API Key），含上游 `/models` 能力探测 |
@@ -82,7 +85,7 @@ wild-work3.exe serve --data ./data         # 数据目录（默认 = exe 同目�
 | `--registry-ref` | `main`（拉取分支/tag/commit；锁版本时写 tag/sha） |
 | `--proxy` | `https://gh-proxy.com/`、`https://ghfast.top/`（与直连**并发竞速**，直连不作依赖） |
 
-主程序分两个包发布：**`wild-work3.exe`（gateway）单独发布且不自动更新**（只在 `/gw/updates` 展示版本 + `sha256` + 手动替换指引）；**`main.zip` = `ww3-core.exe` + `custom-api-ext.exe` + `agent-hook.exe`**，走与插件相同的自动更新机制。第三方插件不走商店：下载符合契约的包，解到 `<plugins>/<id>/<ver>/` 并写 `current`（裸版本号无换行）即可手动安装。
+主程序分两个包发布：**`wild-work3.exe`（gateway）单独发布且不自动更新**（只在 `/gw/updates` 展示版本 + `sha256` + 手动替换指引）；**`main.zip` = `ww3-core.exe` + `custom-api-ext.exe` + `agent-hook.exe`**，走与插件相同的自动更新机制。第三方插件不走商店：下载符合契约的包，解到 `plugins/<id>/`（单版本目录，W3-58）即可手动安装。
 
 ## 命令行自测
 
@@ -95,12 +98,12 @@ ww3-core.exe   channels | models | usage --days 7 | chat
 wild-work3.exe status | models | chat
 ```
 
-core 另有两个影响运行态的开关（serve/stdio/chat 都认，且 `chat` 会透传给 spawn 出的 stdio 子进程）：
+core 另有两个影响运行态的开关（`serve` / `stdio` / `chat` 都认，且 `chat` 会透传给 spawn 出的 stdio 子进程）：
 `--config <file>` 指定统一配置文件（缺省 `<data>/config.json`）、`--hooks none` 禁用全部拦截器（`id1,id2` = 只启用指定实例）。
 典型用途：需要**干净 core 实例**的内部请求（如滚动上下文管理器 EC 的压缩子进程）——否则压缩请求会再过一次
 ec hook 而递归触发压缩。
 
-开关一律双短横线（无单短横线简写），`--data/--auth/--config/--proxy/--base-url/--timeout` 等通用开关的优先级为 flag > `WW3_*` 环境变量 > 缺省；数据目录下 `auths/ logs/ stat/` 三个子目录名是契约。
+开关一律双短横线（无单短横线简写），`--data/--auth/--config/--proxy/--base-url/--timeout` 等通用开关的优先级为 flag > `WW3_*` 环境变量 > 缺省；数据目录下共享子目录 `auths/ logs/ stats/` 三个名字是契约（注意是 `stats`，W3-58 由 `stat` 改名）。
 
 ## 对外 API
 
@@ -129,16 +132,20 @@ curl -N http://127.0.0.1:7863/v1/messages -H "x-api-key: <api-key>" -H "anthropi
 1. **复制 `protocol/` 代码级复用**（Go 插件推荐；独立仓放 `internal/protocol/` 副本，契约副本需与主仓一致）。
 2. **按文本契约自选语言实现**：一行一个 JSON 对象 + `\n`，请求 `{"v":1,"id":"r1","op":"invoke","method":"chat.generate","params":{...}}`，响应是同 `id` 的 `op:"event"` 序列 + 一条 `op:"result"`；stdout 只出协议，日志走 stderr。
 
-必需命令 `call` / `stdio` / `manifest` / `ping`（`call` 是 core 的唯一调用形态：读一条 invoke → 发事件 + 一条 result → 退出）。渠道插件声明 `capabilities.conversation = ["chat.generate"]`，拦截器插件声明 `["hook.stream"]`；`manifest.json` 的 `id` 必须与商店条目 ID、数据归属前缀同源（= 仓库名去掉 `ww3-` 与 `-ext`/`-hook`/`-cli`）。
+必需命令 `call` / `manifest` / `ping`（`call` 是**唯一运行形态**，也是 core 调插件的方式：读一条 invoke → 发事件 + 一条 result → 退出；早期 `stdio` 常连形态已删除）。另有一个条件必需命令 `serve`（仅当 manifest 声明了 `ui` 时必须实现）。渠道插件声明 `capabilities.conversation = ["chat.generate"]`，拦截器插件声明 `["hook.stream"]`；`manifest` 自报的 `id` 必须与商店条目 ID、数据归属前缀同源（安装器会跑一次入口 `manifest` 对表）。
 
 ### 拦截器的 `request.prepare` 能力（可选）
 
 拦截器可额外声明 `capabilities.conversation = ["hook.stream", "request.prepare"]`，从而在**渠道调用之前**获得一次改写请求的机会（注入管理区/工具定义/系统提示，或 fail-closed 拒绝请求）。
 
 - 方法：`request.prepare`（一次性 invoke→result，不产生事件流）。
-- params：`{request, config, hook_id, chain}`，其中 `request` 是**业务载荷视图**：`chat.GenerateRequest` 去掉调度字段（`channel_config`/`account_uid`/`extra` **不下发**，与 W3-35 规则引擎 `ruleOpaqueKeys` 同一边界——渠道基址与密钥不得进任何外部插件进程）。
+- params：`{request, config, hook_id, chain}`，其中 `request` 是**完整请求**（`chat.GenerateRequest`，与发给渠道 worker 的同一份）。
+  **下发不做任何字段过滤**——拦截器的职责就是承接上下游原始数据并据此决策，在 hook 层裁剪字段是错误设计；
+  `hook.stream` 的 `params.request` 同样原样下发（两个方法口径一致）。
 - result：`{"request": <改写片段>}`；`request` 为 null 表示不改写；`ok=false + error` 表示拒绝（渠道不启动，`error.kind` 原样保留供 core 按 errkind 分类）。
-- **回写是按字段的**（不是整包替换）：core 只采纳 `messages` / `tools` / `tool_choice` 三项；`messages` 为 null 视为不改写。`model`/`account_uid`/`channel_config`/`extra`/`conversation_id` 由 core 拥有（路由与选号结果），hook 回了也不采纳。
+- **回写是按字段的**（不是整包替换）：core 只采纳 `messages` / `tools` / `tool_choice` 三项；`messages` 为 null 视为不改写。
+  其余字段（`model`/`account_uid`/`channel_config`/`extra`/`conversation_id`）由 core 在每次 attempt 重新写入，hook 回了也不采纳
+  ——不是「不许看」，而是回写语义必须宽容（hook 通常只回片段，整包替换会把已有值盖成空、渠道基址回落默认上游）。
 - 链语义：正向串行（H0 先改，Hn 后改，每层看到上一层的结果）；未声明该能力的层被跳过。
 - 时序：`request.prepare` 在所有 `hook.stream` 进程 spawn **之前**完成，因此 hook.stream 的 params.request 已是改写后的请求。注意它在 `route.try` 的**每次 attempt** 都会跑一遍（换号/降级时 prepare 进程会被重新拉起），prepare 不得带外部副作用。
 - 未声明 `request.prepare` 的拦截器行为完全不变（向后兼容）。
@@ -167,11 +174,12 @@ curl -N http://127.0.0.1:7863/v1/messages -H "x-api-key: <api-key>" -H "anthropi
 
 | 组件 | 版本 |
 |---|---|
-| gateway | 0.9.0 |
-| core | 0.9.0 |
-| IPC 协议 | 1 |
+| gateway | 0.9.1 |
+| core | 0.9.1 |
+| 官方样板插件 | 0.9.1 |
+| IPC 协议 | 1（文本/Go 契约仓 v1.1.0） |
 
-三者版本号独立；契约演进 append-only（只加可选字段/新方法）。
+组件与 IPC 协议分别版本化；契约仓次版本只扩展可选字段与方法，IPC major 仍为 1。
 
 ## 许可
 

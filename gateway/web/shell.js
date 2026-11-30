@@ -46,6 +46,35 @@ async function loadTopbar() {
 let layout = { main: [], settings: [] };
 let activeMain = null, activeSettings = null;
 
+// 标签溢出：标签条内横向滚动 + 两侧箭头 + 激活标签自动滚到可见。
+function setupTabsScroller(navId, prevId, nextId) {
+  const nav = $$('#' + navId), prev = $$('#' + prevId), next = $$('#' + nextId);
+  if (!nav || !prev || !next) return null;
+  function refresh() {
+    const max = nav.scrollWidth - nav.clientWidth;
+    const on = max > 1;
+    prev.hidden = !on; next.hidden = !on;
+    if (on) { prev.disabled = nav.scrollLeft <= 0; next.disabled = nav.scrollLeft >= max - 1; }
+  }
+  prev.addEventListener('click', () => nav.scrollBy({ left: -220, behavior: 'smooth' }));
+  next.addEventListener('click', () => nav.scrollBy({ left: 220, behavior: 'smooth' }));
+  nav.addEventListener('scroll', refresh);
+  window.addEventListener('resize', refresh);
+  return {
+    refresh,
+    reveal(key) {
+      const btn = nav.querySelector('.mtab[data-tab="' + CSS.escape(key) + '"]');
+      if (!btn) return;
+      const r = nav.getBoundingClientRect(), b = btn.getBoundingClientRect();
+      if (b.left < r.left) nav.scrollBy({ left: b.left - r.left - 10, behavior: 'smooth' });
+      else if (b.right > r.right) nav.scrollBy({ left: b.right - r.right + 10, behavior: 'smooth' });
+      refresh();
+    },
+  };
+}
+const mainScroller = setupTabsScroller('mainTabs', 'mainTabsPrev', 'mainTabsNext');
+const settingsScroller = setupTabsScroller('settingsTabs', 'settingsTabsPrev', 'settingsTabsNext');
+
 async function loadLayout() {
   layout = await api('/gw/ui/layout');
   renderMainTabs();
@@ -59,6 +88,7 @@ function renderMainTabs() {
   const nav = $$('#mainTabs');
   nav.innerHTML = layout.main.map((s) => `<button class="mtab" data-tab="${esc(tabKey(s))}">${esc(s.title)}</button>`).join('');
   nav.querySelectorAll('.mtab').forEach((b) => b.addEventListener('click', () => switchMain(b.dataset.tab)));
+  if (mainScroller) mainScroller.refresh();
   if (layout.main.length && !activeMain) switchMain(tabKey(layout.main[0]));
 }
 
@@ -66,6 +96,7 @@ function renderSettingsTabs() {
   const nav = $$('#settingsTabs');
   nav.innerHTML = layout.settings.map((s) => `<button class="mtab" data-tab="${esc(tabKey(s))}">${esc(s.title)}</button>`).join('');
   nav.querySelectorAll('.mtab').forEach((b) => b.addEventListener('click', () => switchSettings(b.dataset.tab)));
+  if (settingsScroller) settingsScroller.refresh();
 }
 
 function findMain(key) { return layout.main.find((s) => tabKey(s) === key); }
@@ -85,6 +116,7 @@ async function switchMain(key) {
   const s = findMain(key); if (!s) return;
   activeMain = key;
   $$all('#mainTabs .mtab').forEach((b) => b.classList.toggle('active', b.dataset.tab === key));
+  if (mainScroller) mainScroller.reveal(key);
   showFrameError('');
   if (s.owner === 'ext') {
     showLoading(true, '正在启动插件界面…');
@@ -106,6 +138,7 @@ async function switchSettings(key) {
   const s = findSettings(key); if (!s) return;
   activeSettings = key;
   $$all('#settingsTabs .mtab').forEach((b) => b.classList.toggle('active', b.dataset.tab === key));
+  if (settingsScroller) settingsScroller.reveal(key);
   $$('#setFrameError').hidden = true;
   if (s.owner === 'ext') {
     $$('#setLoading').style.display = '';

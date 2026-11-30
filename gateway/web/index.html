@@ -53,8 +53,12 @@
   </header>
 
   <section class="panel">
-    <!-- 主面板导航 -->
-    <nav class="main-tabs" id="mainTabs"></nav>
+    <!-- 主面板导航（标签超宽时左右箭头切换） -->
+    <div class="tabs-bar">
+      <button type="button" class="tab-arrow prev" id="mainTabsPrev" hidden aria-label="向左滚动标签">‹</button>
+      <nav class="main-tabs" id="mainTabs"></nav>
+      <button type="button" class="tab-arrow next" id="mainTabsNext" hidden aria-label="向右滚动标签">›</button>
+    </div>
     <!-- iframe 容器 -->
     <div class="frame-wrap">
       <div class="frame-loading" id="frameLoading">
@@ -69,7 +73,11 @@
   <div class="overlay hidden" id="settingsOverlay">
     <div class="overlay-box wide">
       <h3>设置</h3>
-      <nav class="main-tabs settabs" id="settingsTabs"></nav>
+      <div class="tabs-bar settabs-bar">
+        <button type="button" class="tab-arrow prev" id="settingsTabsPrev" hidden aria-label="向左滚动标签">‹</button>
+        <nav class="main-tabs settabs" id="settingsTabs"></nav>
+        <button type="button" class="tab-arrow next" id="settingsTabsNext" hidden aria-label="向右滚动标签">›</button>
+      </div>
       <div class="frame-wrap setframe">
         <div class="frame-loading" id="setLoading"><div class="spinner"></div><div class="load-text">正在加载…</div></div>
         <iframe id="setFrame" class="frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" title="设置内容"></iframe>

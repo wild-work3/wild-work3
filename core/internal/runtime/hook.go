@@ -100,9 +100,10 @@ type hookChain struct {
 //
 // request 是**可改写**的：hook 处理后用 result 返回改写后的 request。
 // 与 hook.stream 的 params.request 只读不同——prepare 阶段就是为了改写而存在。
-// 下发的是 prepareView(req)：调度字段（channel_config/account_uid/extra）已摘除，见下方边界说明。
+// 下发的是**完整请求**（含 channel_config/account_uid/extra）：拦截器要能承接上下游原始数据，
+// core 不在 hook 层做任何字段过滤（见 HOOK_PROTOCOL §4.2 的删除说明）。
 type PrepareParams struct {
-	Request *chat.GenerateRequest `json:"request,omitempty"` // 可改写的业务请求（不含调度字段）
+	Request *chat.GenerateRequest `json:"request,omitempty"` // 完整业务请求（与发给渠道 worker 的同一份）
 	Config  map[string]any        `json:"config,omitempty"`  // 该实例配置
 	HookID  string                `json:"hook_id,omitempty"` // 实例 ID
 	Chain   hookChain             `json:"chain"`             // 链位置
@@ -111,26 +112,27 @@ type PrepareParams struct {
 // PrepareResult 是 request.prepare 方法的 result。
 //
 // core 只取 request 里的**业务载荷**（messages/tools/tool_choice），其余字段一律忽略——
-// 不是整包替换。理由与 route.applyChannelRules 同源（W3-35 规则引擎安全边界）：
-//   - model 是路由与降级链选定的结果，hook 改写它等于撤销 core 的调度决策；
-//   - account_uid/channel_config 是 core 的选号结果与渠道配置（含基址/密钥），既不下发也不接受回写；
-//
-// 整包替换会让「hook 少回一个字段」变成静默错账号/错上游（陷阱 20），而按字段取则天然宽容：
-// hook 只需回它真正想改的部分。messages 为 null 视为不改写（空历史请求无业务意义，不让它静默成立）。
+// **不是**因为「调度字段不许给 hook 看」（那类限制已删除，hook 拿到的是完整请求），
+// 而是因为回写语义需要宽容：hook 通常只回它真正想改的部分（真实现实测只回 {messages,model}），
+// 若整包替换，少回的字段就会把 core 已填好的 account_uid/channel_config 覆盖成空值，
+// 渠道基址回落默认上游（陷阱 20）。按字段取则「没回 = 不改」，天然安全。
+// model 同理由 core 拥有（它会按路由结果重新填），与 hook 看不看得见无关。
 // 返回 ok=false + error 表示拒绝请求（fail-closed，请求不发上游）。
 type PrepareResult struct {
 	// Request 是改写后的请求；nil 表示不改写（原样继续）。
 	Request *chat.GenerateRequest `json:"request,omitempty"`
 }
 
-// prepareView 返回摘掉调度字段的请求副本（下发给 hook 进程用）。
+// hookRequest 返回下发给 hook 的请求：**原样下发，不做任何字段过滤**。
 //
-// 与 route.ruleOpaqueKeys 同口径：channel_config 含渠道基址与密钥、account_uid 是 core
-// 选号结果、extra 是调度扩展字段，三者都不得越过拦截器边界（W3-07/W3-35）。
-// hook 决策只需要 model 与 messages，摘掉不影响任何合法用途。
-func prepareView(req *chat.GenerateRequest) *chat.GenerateRequest {
+// 早期实现曾在这里摘掉 channel_config/account_uid/extra，理由是「凭据绝不过 IPC」。
+// 该理由已**废弃并删除**：拦截器的职责就是承接上下游原始数据并据此决策，
+// 在 hook 层裁剪字段既让 hook 无法判断真实上下文，又制造了「prepare 看不见、
+// hook.stream 却看得见」的口径分裂（同一份字段两条不同的可见性规则）。
+// 凭据的真正边界是「不落盘 / 不进日志 / 不对外输出」（W3-07 的落盘口径），
+// 不是「不进插件进程」——插件本来就持有自己的凭据。
+func hookRequest(req *chat.GenerateRequest) *chat.GenerateRequest {
 	v := *req
-	v.ChannelConfig, v.AccountUID, v.Extra = nil, "", nil
 	return &v
 }
 
@@ -164,7 +166,7 @@ func (m *Manager) PrepareHooks(
 			continue
 		}
 		params := PrepareParams{
-			Request: prepareView(req),
+			Request: hookRequest(req),
 			Config:  h.Config,
 			HookID:  h.ID,
 			Chain:   hookChain{Index: idx, Total: total},
@@ -306,7 +308,8 @@ func (m *Manager) RunHooks(
 		if i > 0 {
 			target = in[i-1]
 		}
-		params := hookParams{Request: req, Config: h.Config, HookID: h.ID}
+		// 与 request.prepare 同一份请求视图（原样下发，不过滤字段）。
+		params := hookParams{Request: hookRequest(req), Config: h.Config, HookID: h.ID}
 		params.Chain = hookChain{Index: i, Total: n}
 		cb := &rpc.Callback{OnEvent: func(msg *jsonl.Msg) error {
 			return target.push(msg.Event, msg.Data)
