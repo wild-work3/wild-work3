@@ -173,4 +173,6 @@ if [ "$DO_ZIP" = 1 ]; then
   rm -rf "$OUT/.data" "$HELPER"
 fi
 
-ls -l --block-size=1 "$OUT" | awk 'NR>1 && $NF ~ /\.(exe|zip)$/ {printf "  %-34s %8.2f MB\n", $NF, $5/1048576}'
+# 摘要行跨平台：不能用 GNU ls 的 --block-size（macOS BSD ls 不认，darwin/amd64 CI 实测报错）；
+# 两平台的 ls -l 第 5 列都是字节数，直接 awk 换算 MB。
+ls -l "$OUT" | awk 'NR>1 && $NF ~ /\.(exe|zip)$/ {printf "  %-34s %8.2f MB\n", $NF, $5/1048576}'
