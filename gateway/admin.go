@@ -49,7 +49,8 @@ func newGWConfig(dataDir string) *gwConfig {
 
 // loadGatewaySection 读 gateway 段（缺省段返回默认值 + 环境变量覆盖）。
 func loadGatewaySection(f *appconfig.File) gatewayConfig {
-	var c gatewayConfig
+	// 默认 API-Key：本机个人工具，给一个可读的默认值而不是空（用户仍可在设置里改）。
+	c := gatewayConfig{APIKey: "WildWorkAPI"}
 	if b, err := f.Section(appconfig.SectionGateway); err == nil && len(b) > 0 {
 		_ = json.Unmarshal(b, &c)
 	}
@@ -261,6 +262,19 @@ func gwStateView(cfg *gwConfig, listen string) map[string]any {
 		"admin_password":     maskSecret(c.AdminPass),
 		"admin_password_set": c.AdminPass != "",
 		"autostart":          autostartEnabled(),
+		"trace":              c.Trace,
+	}
+}
+
+// gwSecretHandler 仅在用户主动点击显示时返回 API-Key；外围管理鉴权保护该端点。
+func gwSecretHandler(cfg *gwConfig) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Query().Get("key") != "api_key" {
+			jsonErr(w, http.StatusBadRequest, "只允许读取 API-Key")
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		jsonOut(w, map[string]any{"ok": true, "value": cfg.Get().APIKey})
 	}
 }
 
@@ -283,6 +297,7 @@ func gwConfigHandler(cfg *gwConfig, onSaved func()) http.HandlerFunc {
 				APIKey        *string `json:"api_key"`
 				AdminPassword *string `json:"admin_password"`
 				Autostart     *bool   `json:"autostart"`
+				Trace         *bool   `json:"trace"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				jsonErr(w, http.StatusBadRequest, err.Error())
@@ -301,6 +316,10 @@ func gwConfigHandler(cfg *gwConfig, onSaved func()) http.HandlerFunc {
 				if body.AdminPassword != nil && !strings.HasPrefix(*body.AdminPassword, "***") {
 					c.AdminPass = *body.AdminPassword
 					msgParts = append(msgParts, "管理口令")
+				}
+				if body.Trace != nil {
+					c.Trace = *body.Trace
+					msgParts = append(msgParts, "调试模式（重启 gateway 后生效）")
 				}
 			}); err != nil {
 				jsonErr(w, http.StatusInternalServerError, err.Error())

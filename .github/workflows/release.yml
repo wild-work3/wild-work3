@@ -1,0 +1,129 @@
+name: release
+
+# 打 tag（v*）即发布**全平台**产物：4 个二进制 + main.zip + 两个官方样板插件包。
+#
+# 主仓发布形状（W3-48 / W3-55）：
+#   gateway（wild-work3）单独发布、**不自动更新**（只展示版本 + sha256 + 手动替换指引）；
+#   main.zip = ww3-core + custom-api-ext + agent-hook，走与其他插件相同的下载/校验/切换机制；
+#   两个官方样板（custom-api / agent）另打独立插件包，供插件商店安装。
+#
+# 6 个平台构建：windows/linux 在 ubuntu-latest 上交叉编译（CGO_ENABLED=0，纯 Go 无 cgo 依赖）；
+# darwin 在 macOS runner 上原生编译（gateway 的 macOS 托盘依赖 systray 的 cgo/Cocoa，
+# 无法在 ubuntu 上交叉）：
+#   * manifest 由 build.sh 用本机 helper 吐（交叉时目标二进制跑不起来），内容与平台无关；
+#   * gateway 的 rsrc_windows_amd64.syso 已提交，windows/amd64 交叉编译自动链接（其余平台无图标）。
+#
+# 相对旧版 dev 仓库 build.yml 的取舍（W3-71 后核实）：
+#   * 不用 -H windowsgui（gateway 是 CLI + 托盘混合，隐藏控制台会废掉 serve/chat/status 命令）；
+#   * 不动态生成 syso（已提交）、不打包 .app/.dmg、不发 dev-build 预发布（正式发版走 tag）；
+#   * 无 conformance / 注册表 PR：conformance 是独立工具，由插件仓自行接入，主仓不替跑。
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要发布/补传的 tag（缺省用当前 ref 的 tag）'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  # ---- 1. 六平台构建（每个平台一个 job，产物各自上传）----
+  # darwin 用 macOS runner（gateway 的 systray 需要 cgo），其余平台 ubuntu 交叉编译。
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows/amd64
+            os: ubuntu-latest
+          - target: windows/arm64
+            os: ubuntu-latest
+          - target: linux/amd64
+            os: ubuntu-latest
+          - target: linux/arm64
+            os: ubuntu-latest
+          - target: darwin/amd64
+            os: macos-latest
+          - target: darwin/arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 构建（含出包）${{ matrix.target }}
+        run: bash build.sh --zip --target "${{ matrix.target }}"
+
+      # gateway 单独发布（不进任何 zip），裸二进制名必须带平台后缀，
+      # 否则 linux/darwin 的无后缀同名文件在 merge 时会互相覆盖。
+      - name: gateway 裸二进制重命名带平台后缀
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          os="${TARGET%%/*}"; arch="${TARGET##*/}"
+          exe="wild-work3"; [ "$os" = windows ] && exe="wild-work3.exe"
+          dst="wild-work3-$os-$arch"; [ "$os" = windows ] && dst="$dst.exe"
+          [ -f "dist/$exe" ] || { echo "缺 gateway 产物 dist/$exe"; ls -l dist; exit 1; }
+          mv "dist/$exe" "dist/$dst"
+          echo "gateway: $dst"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: main-${{ strategy.job-index }}
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/wild-work3-*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---- 2. 汇总发布（单 job 创建 release，天然无并发 422）----
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: main-*
+          path: dist
+          merge-multiple: true
+
+      - name: 校验产物齐备（6 平台 × 3 包 + 6 个 gateway）
+        run: |
+          set -euo pipefail
+          ls -l dist
+          ver=$(ls dist/main-*.zip | head -1 | sed 's/.*main-\([0-9][0-9.]*\)-.*/\1/')
+          [ -n "$ver" ] || { echo "读不出 main.zip 版本号"; exit 1; }
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+          n_main=$(ls dist/main-"$ver"-*.zip | wc -l)
+          n_api=$(ls dist/custom-api-"$ver"-*.zip | wc -l)
+          n_agent=$(ls dist/agent-"$ver"-*.zip | wc -l)
+          n_gw=$(ls dist/wild-work3-* | wc -l)
+          [ "$n_main" -eq 6 ]  || { echo "期望 6 个 main.zip，实际 $n_main"; exit 1; }
+          [ "$n_api" -eq 6 ]   || { echo "期望 6 个 custom-api 包，实际 $n_api"; exit 1; }
+          [ "$n_agent" -eq 6 ] || { echo "期望 6 个 agent 包，实际 $n_agent"; exit 1; }
+          [ "$n_gw" -eq 6 ]    || { echo "期望 6 个 gateway 二进制，实际 $n_gw"; exit 1; }
+          echo "产物齐备：main×$n_main custom-api×$n_api agent×$n_agent gateway×$n_gw"
+
+      - name: 发布 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="${{ github.event.inputs.tag }}"
+          [ -n "$tag" ] || tag="${GITHUB_REF_NAME}"
+          case "$tag" in v*) ;; *) tag="v$tag" ;; esac
+          # 版本门：tag 与产物版本一致才发布，避免「tag v0.9.0 却上传 0.9.0 与 1.0.0 混包」
+          [ "$tag" = "v$VERSION" ] || { echo "tag($tag) 与产物版本($VERSION) 不一致"; exit 1; }
+          gh release view "$tag" >/dev/null 2>&1 || \
+            gh release create "$tag" --title "$tag" --notes "WW3 主程序 $VERSION（gateway + core + 两个官方样板，6 平台）"
+          gh release upload "$tag" dist/*.zip dist/*.sha256 dist/wild-work3-* --clobber

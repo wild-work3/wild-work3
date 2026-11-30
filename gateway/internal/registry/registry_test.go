@@ -45,23 +45,23 @@ func TestSourceURLs(t *testing.T) {
 
 func TestParseFileHardChecks(t *testing.T) {
 	sha := strings.Repeat("ab", 32)
-	good := fmt.Sprintf(`{"schema":2,"id":"demo","type":"channel","name":"演示","repo":"o/r",
+	good := fmt.Sprintf(`{"schema":2,"id":"demo","type":"plugin","name":"演示","repo":"o/r",
 		"versions":[{"version":"1.0.0","file":"demo-1.0.0.zip","sha256":"%s"}]}`, sha)
 	p, warns, err := ParseFile("demo.json", []byte(good))
 	if err != nil {
 		t.Fatalf("合法注册文件被拒: %v", err)
 	}
-	if p.ID != "demo" || p.Type != TypeChannel || len(p.Versions) != 1 || len(warns) != 0 {
+	if p.ID != "demo" || p.Type != TypePlugin || len(p.Versions) != 1 || len(warns) != 0 {
 		t.Fatalf("解析结果不对: %+v warns=%v", p, warns)
 	}
 
 	cases := []struct{ name, file, body, want string }{
-		{"schema 不认", "demo.json", `{"schema":9,"id":"demo","type":"channel","name":"x","repo":"o/r"}`, "schema"},
+		{"schema 不认", "demo.json", `{"schema":9,"id":"demo","type":"plugin","name":"x","repo":"o/r"}`, "schema"},
 		{"id 与文件名不符", "other.json", good, "文件名"},
 		{"type 非法", "demo.json", `{"schema":2,"id":"demo","type":"weird","name":"x","repo":"o/r"}`, "type"},
-		{"缺 name", "demo.json", `{"schema":2,"id":"demo","type":"channel","repo":"o/r"}`, "name"},
-		{"repo 非 GitHub", "demo.json", `{"schema":2,"id":"demo","type":"channel","name":"x","repo":"https://gitlab.com/o/r"}`, "GitHub"},
-		{"缺 repo", "demo.json", `{"schema":2,"id":"demo","type":"channel","name":"x"}`, "repo"},
+		{"缺 name", "demo.json", `{"schema":2,"id":"demo","type":"plugin","repo":"o/r"}`, "name"},
+		{"repo 非 GitHub", "demo.json", `{"schema":2,"id":"demo","type":"plugin","name":"x","repo":"https://gitlab.com/o/r"}`, "GitHub"},
+		{"缺 repo", "demo.json", `{"schema":2,"id":"demo","type":"plugin","name":"x"}`, "repo"},
 		{"坏 JSON", "demo.json", `{`, "解析"},
 	}
 	for _, c := range cases {
@@ -77,7 +77,7 @@ func TestParseFileHardChecks(t *testing.T) {
 	}
 
 	// 版本级问题只丢该条并进 warns（不拖垮整个文件）
-	mixed := fmt.Sprintf(`{"schema":2,"id":"demo","type":"channel","name":"x","repo":"o/r","versions":[
+	mixed := fmt.Sprintf(`{"schema":2,"id":"demo","type":"plugin","name":"x","repo":"o/r","versions":[
 		{"version":"1.0.0","file":"demo-1.0.0.zip","sha256":"%s"},
 		{"version":"1.1.0"},
 		{"version":"1.2.0","file":"demo-1.2.0.zip","sha256":"deadbeef"},
@@ -109,7 +109,7 @@ func TestParseFileMultiPlatform(t *testing.T) {
 		vs = append(vs, fmt.Sprintf(`{"version":"1.0.0","file":"w-1.0.0-%s-%s.zip","sha256":"%s","os":"%s","arch":"%s"}`,
 			p[0], p[1], sha, p[0], p[1]))
 	}
-	body := fmt.Sprintf(`{"schema":2,"id":"w","type":"channel","name":"x","repo":"o/r","versions":[%s]}`,
+	body := fmt.Sprintf(`{"schema":2,"id":"w","type":"plugin","name":"x","repo":"o/r","versions":[%s]}`,
 		strings.Join(vs, ","))
 	p, warns, err := ParseFile("w.json", []byte(body))
 	if err != nil {
@@ -122,7 +122,7 @@ func TestParseFileMultiPlatform(t *testing.T) {
 		t.Fatalf("同一版本不同平台不该产生 warn: %v", warns)
 	}
 	// 真重复 = 同 version + 同 os + 同 arch，只留头一条并记 warn
-	dup := fmt.Sprintf(`{"schema":2,"id":"w","type":"channel","name":"x","repo":"o/r","versions":[
+	dup := fmt.Sprintf(`{"schema":2,"id":"w","type":"plugin","name":"x","repo":"o/r","versions":[
 		{"version":"1.0.0","file":"a.zip","sha256":"%s","os":"linux","arch":"amd64"},
 		{"version":"1.0.0","file":"b.zip","sha256":"%s","os":"linux","arch":"amd64"}]}`, sha, sha)
 	p2, warns2, err := ParseFile("w.json", []byte(dup))
@@ -172,24 +172,26 @@ func TestPickVersion(t *testing.T) {
 	if onlyOther.Installable() {
 		t.Fatal("只有别的平台时不可安装")
 	}
-	if p.ExeName() != "d-ext.exe" && p.ExeName() != "d-ext" {
+	if p.ExeName() != "d.exe" && p.ExeName() != "d" {
 		t.Fatalf("exe 名不对: %s", p.ExeName())
 	}
-	hook := PluginEntry{ID: "h", Type: TypeHook}
-	if !strings.Contains(hook.ExeName(), "h-hook") {
-		t.Fatalf("hook 的 exe 名不对: %s", hook.ExeName())
+	plug := PluginEntry{ID: "h"}
+	if !strings.Contains(plug.ExeName(), "h") {
+		t.Fatalf("插件 exe 名不对: %s", plug.ExeName())
 	}
 }
 
 func TestCheckFileName(t *testing.T) {
 	// file 会被直接拼进下载 URL（repo + version + file），所以只收纯文件名。
-	for _, ok := range []string{"workbuddy-1.4.2.zip", "demo.zip", "A-1.0.ZIP"} {
+	// W3-58：允许裸二进制（单二进制插件）与 .zip（多文件/解释器插件）。
+	for _, ok := range []string{"workbuddy-1.4.2.zip", "demo.zip", "A-1.0.ZIP",
+		"workbuddy-ext.exe", "agent-hook", "run.cmd", "app.sh"} {
 		if err := checkFileName(ok); err != nil {
 			t.Fatalf("%q 应合法: %v", ok, err)
 		}
 	}
 	for _, bad := range []string{"", "  ", " demo.zip", "demo.zip ", "../demo.zip", "sub/demo.zip",
-		`sub\demo.zip`, ".", "..", "demo.tar.gz", "demo"} {
+		`sub\demo.zip`, ".", "..", "demo.tar.gz", "demo.json", "README.md"} {
 		if err := checkFileName(bad); err == nil {
 			t.Fatalf("%q 应被拒", bad)
 		}
@@ -327,13 +329,13 @@ func TestParseTarball(t *testing.T) {
 			"versions":[{"version":"1.0.0","file":"demo-1.0.0.zip","sha256":"%s"}]}`, id, typ, id, id, sha)
 	}
 	body := tarGz(t, map[string]string{
-		"demo.json":     good("demo", "channel"),
-		"hooked.json":   good("hooked", "hook"),
+		"demo.json":     good("demo", "plugin"),
+		"hooked.json":   good("hooked", "plugin"),
 		"main.json":     good("main", "main"),
-		"Bad_Name.json": good("bad", "channel"),    // 命名不合规 → 静默忽略
-		"nested/x.json": good("nested", "channel"), // 非顶层 → 忽略
+		"Bad_Name.json": good("bad", "plugin"),    // 命名不合规 → 静默忽略
+		"nested/x.json": good("nested", "plugin"), // 非顶层 → 忽略
 		"broken.json":   `{`,                       // JSON 错 → errors
-		"mismatch.json": good("other", "channel"),  // id 与文件名不符 → errors
+		"mismatch.json": good("other", "plugin"),  // id 与文件名不符 → errors
 		"README.md":     "不是注册文件",                  // 非 json → 忽略
 	})
 	snap, err := ParseTarball(body)
@@ -363,7 +365,7 @@ func TestParseTarball(t *testing.T) {
 
 	// 平铺形态（手工 `tar -czf x.tgz .`，没有顶层目录）也必须能读，
 	// 否则换个打包方式整份清单就空（自建本地注册表仓实测踩过）。
-	flat := tarGzFlat(t, map[string]string{"demo.json": good("demo", "channel"),
+	flat := tarGzFlat(t, map[string]string{"demo.json": good("demo", "plugin"),
 		"main.json": good("main", "main")})
 	fs, err := ParseTarball(flat)
 	if err != nil {
@@ -376,7 +378,7 @@ func TestParseTarball(t *testing.T) {
 
 func TestLoadConditional(t *testing.T) {
 	tarball := tarGz(t, map[string]string{
-		"demo.json": fmt.Sprintf(`{"schema":2,"id":"demo","type":"channel","name":"d","repo":"o/r",
+		"demo.json": fmt.Sprintf(`{"schema":2,"id":"demo","type":"plugin","name":"d","repo":"o/r",
 			"versions":[{"version":"1.0.0","file":"demo-1.0.0.zip","sha256":"%s"}]}`, strings.Repeat("ab", 32)),
 	})
 	const etag = `W/"abc123"`
@@ -424,7 +426,7 @@ func TestLoadConditional(t *testing.T) {
 // Cache：TTL 内不重拉；失败保留旧快照 + 负缓存。
 func TestCacheTTLAndNegative(t *testing.T) {
 	tarball := tarGz(t, map[string]string{
-		"demo.json": fmt.Sprintf(`{"schema":2,"id":"demo","type":"channel","name":"d","repo":"o/r",
+		"demo.json": fmt.Sprintf(`{"schema":2,"id":"demo","type":"plugin","name":"d","repo":"o/r",
 			"versions":[{"version":"1.0.0","file":"demo-1.0.0.zip","sha256":"%s"}]}`, strings.Repeat("ab", 32)),
 	})
 	var hits int

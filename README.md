@@ -1,7 +1,7 @@
 # wild-work3（主项目）
 
 把各类上游 AI 服务（官方 API Key、网页版客户端、匿名免费通道）聚合成 **OpenAI 兼容 API** 的多进程工具。
-本仓库是主项目单 Go module，一次构建产出四个二进制：**gateway**（对外唯一出口 `wild-work3`）、**core**（业务运行时 `ww3-core`）、以及两个官方样板插件 `custom-api-ext` / `loopguard-hook`。
+本仓库是主项目单 Go module，一次构建产出四个二进制：**gateway**（对外唯一出口 `wild-work3`）、**core**（业务运行时 `ww3-core`）、以及两个官方样板插件 `custom-api-ext` / `agent-hook`。
 
 内部对话数据面一律走 **stdio + 版本化 JSONL 流式 IPC**，HTTP 只作外部入口：
 
@@ -36,7 +36,7 @@
 | `gateway/` | 二进制 `wild-work3`：`internal/{v1,gw,ipc,proxy,registry,store,tray}` |
 | `core/` | 二进制 `ww3-core`：`internal/{api,config,pool,route,runtime,scheduler,stat}`，`internal/api/web/` 为 Web UI（`//go:embed`） |
 | `custom-api-ext/` | 官方渠道样板：自定义 OpenAI 兼容端点（API Key），含上游 `/models` 能力探测 |
-| `loopguard-hook/` | 官方拦截器样板：思考链死循环守卫（`hook.stream` 逐帧检测，命中即中断且不伪造 `[DONE]`） |
+| `agent-hook/` | 官方拦截器样板：**思考链死循环守卫**（`hook.stream` 逐帧检测，命中即中断且不伪造 `[DONE]`）+ **工具总线仪表盘**（主面板标签：工具开关 + 调用台账，W3-68/W3-69） |
 | `appconfig/` | 全项目唯一 `config.json`（`gateway` / `core` / `rules` 三段），单写者 + 跨进程锁，坏 JSON fail closed |
 | `rules/` | 规则引擎（`regex` + 受限 `jsonpath`，Anchor 预检）；默认规则表内嵌在 `rules/ruleset/`，权威在 core，Pass A 在 gateway 执行 |
 | `build.sh` | 本仓**独立**构建脚本：克隆即可 `bash build.sh`，不依赖工作区根的批处理（根脚本只是逐个调用各仓自带的它，再把 `.exe` 汇总到根 `dist/`） |
@@ -46,7 +46,7 @@
 Go 1.26.6。仓库根即 module `wild-work3/main`，自带独立构建脚本（不依赖任何外部脚本）：
 
 ```bash
-bash build.sh          # 产出 dist/{wild-work3,ww3-core,custom-api-ext,loopguard-hook}.exe
+bash build.sh          # 产出 dist/{wild-work3,ww3-core,custom-api-ext,agent-hook}.exe
 bash build.sh --zip    # 顺带给两个官方样板各打一个插件包 dist/<id>-<version>.zip（包根 = exe + manifest.json）
 bash build.sh --clean  # 只清 dist/ 里的产物，不动运行数据；--debug 保留符号表与本机路径
 ```
@@ -57,12 +57,12 @@ bash build.sh --clean  # 只清 dist/ 里的产物，不动运行数据；--debu
 go build -trimpath "-ldflags=-s -w" -o dist/wild-work3.exe      ./gateway
 go build -trimpath "-ldflags=-s -w" -o dist/ww3-core.exe        ./core
 go build -trimpath "-ldflags=-s -w" -o dist/custom-api-ext.exe  ./custom-api-ext
-go build -trimpath "-ldflags=-s -w" -o dist/loopguard-hook.exe  ./loopguard-hook
+go build -trimpath "-ldflags=-s -w" -o dist/agent-hook.exe  ./agent-hook
 ```
 
 两个参数都不是可省的：`-s -w` 去符号表与 DWARF（四个二进制 35.9MB → 25.3MB）；`-trimpath` 不把本机绝对路径与 `$GOPATH/pkg/mod` 烧进产物（实测不带时 gateway 里有 36 处项目路径与 31 处模块缓存路径，公开产物会泄露本机目录）。
 
-Go 单文件是静态链接整条依赖闭包，体积与「是不是纯 CLI」无关：带 `net/http` + TLS 的最小 CLI 就 7MB 起，gateway 再叠 systray、core 再叠 `//go:embed` 的 Web UI（104KB）；不依赖 `net/http` 的 `loopguard-hook` 只需 2.8MB——反向印证体积来自依赖图而非业务代码量。
+Go 单文件是静态链接整条依赖闭包，体积与「是不是纯 CLI」无关：带 `net/http` + TLS 的最小 CLI 就 7MB 起，gateway 再叠 systray、core 再叠 `//go:embed` 的 Web UI（104KB）；不依赖 `net/http` 的 `agent-hook` 只需 2.8MB——反向印证体积来自依赖图而非业务代码量。
 
 ## 运行
 
@@ -82,7 +82,7 @@ wild-work3.exe serve --data ./data         # 数据目录（默认 = exe 同目�
 | `--registry-ref` | `main`（拉取分支/tag/commit；锁版本时写 tag/sha） |
 | `--proxy` | `https://gh-proxy.com/`、`https://ghfast.top/`（与直连**并发竞速**，直连不作依赖） |
 
-主程序分两个包发布：**`wild-work3.exe`（gateway）单独发布且不自动更新**（只在 `/gw/updates` 展示版本 + `sha256` + 手动替换指引）；**`main.zip` = `ww3-core.exe` + `custom-api-ext.exe` + `loopguard-hook.exe`**，走与插件相同的自动更新机制。第三方插件不走商店：下载符合契约的包，解到 `<plugins>/<id>/<ver>/` 并写 `current`（裸版本号无换行）即可手动安装。
+主程序分两个包发布：**`wild-work3.exe`（gateway）单独发布且不自动更新**（只在 `/gw/updates` 展示版本 + `sha256` + 手动替换指引）；**`main.zip` = `ww3-core.exe` + `custom-api-ext.exe` + `agent-hook.exe`**，走与插件相同的自动更新机制。第三方插件不走商店：下载符合契约的包，解到 `<plugins>/<id>/<ver>/` 并写 `current`（裸版本号无换行）即可手动安装。
 
 ## 命令行自测
 
@@ -141,7 +141,7 @@ curl -N http://127.0.0.1:7863/v1/messages -H "x-api-key: <api-key>" -H "anthropi
 - **回写是按字段的**（不是整包替换）：core 只采纳 `messages` / `tools` / `tool_choice` 三项；`messages` 为 null 视为不改写。`model`/`account_uid`/`channel_config`/`extra`/`conversation_id` 由 core 拥有（路由与选号结果），hook 回了也不采纳。
 - 链语义：正向串行（H0 先改，Hn 后改，每层看到上一层的结果）；未声明该能力的层被跳过。
 - 时序：`request.prepare` 在所有 `hook.stream` 进程 spawn **之前**完成，因此 hook.stream 的 params.request 已是改写后的请求。注意它在 `route.try` 的**每次 attempt** 都会跑一遍（换号/降级时 prepare 进程会被重新拉起），prepare 不得带外部副作用。
-- 未声明 `request.prepare` 的拦截器（如 loopguard）行为完全不变（向后兼容）。
+- 未声明 `request.prepare` 的拦截器行为完全不变（向后兼容）。
 
 **完整 JSONL 示例**（注入一条管理区 system 消息到 messages 最前）：
 
@@ -167,8 +167,8 @@ curl -N http://127.0.0.1:7863/v1/messages -H "x-api-key: <api-key>" -H "anthropi
 
 | 组件 | 版本 |
 |---|---|
-| gateway | 1.0.0 |
-| core | 1.0.0 |
+| gateway | 0.9.0 |
+| core | 0.9.0 |
 | IPC 协议 | 1 |
 
 三者版本号独立；契约演进 append-only（只加可选字段/新方法）。

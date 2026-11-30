@@ -1,8 +1,7 @@
 // Package channel 实现 custom-api 渠道插件（自定义 OpenAI 兼容端点，API Key 认证）。
 //
-// 运行形态遵循 W3-20：`call`（一次性）与 `stdio`（常连）两种形态，
-// 两者由同一份 registry() 方法表驱动，不存在“CLI 专用捷径”。core 一律用 call，
-// 一次调用一个进程、结束即回收，不常驻。
+// 运行形态遵循 W3-20/W3-65：只有 `call` 一种形态（一 invoke 一进程，不常驻），
+// 由同一份 registry() 方法表驱动，不存在“CLI 专用捷径”。
 package channel
 
 import (
@@ -15,6 +14,7 @@ import (
 	"strconv"
 	"time"
 
+	"wild-work3/main/protocol/cli"
 	"wild-work3/main/protocol/errkind"
 	"wild-work3/main/protocol/meta"
 	"wild-work3/main/protocol/plugin"
@@ -30,18 +30,16 @@ func Manifest() meta.Manifest {
 		ID: PluginID,
 		// Name 即面板「＋ 自定义模型」按钮文案（账号页按插件 name 渲染入口），沿用旧版叫法。
 		Name:    "自定义模型",
-		Version: "1.0.0",
-		Kind:    "channel",
+		Version: "0.9.0",
 		// 与旧版一致：Provider（渠道标识 + base_url + api_key）全部由用户自建，可任意多个，
 		// 实例 ID 即模型命名空间前缀；因此不预置空配置占位渠道（面板「自定义模型」列表增删改）。
 		MultiChannels: true,
 		Protocol:      meta.ProtocolRng{Min: 1, Max: 1},
 		Execution: meta.Execution{
-			// call：core 每个调用起一个进程（控制面查模型、会话面 chat.generate）
-			Control:            plugin.ModeCall,
-			Conversation:       plugin.ModeCall,
-			MaxWorkers:         4, // 同插件并发上限（防止面板批量操作瞬间拉起一堆进程）
-			IdleTimeoutSeconds: 0, // 无常驻进程，无空闲回收概念
+			// 唯一形态 call（W3-65）：core 每个调用起一个进程（控制面查模型、会话面 chat.generate）
+			Control:      plugin.ModeCall,
+			Conversation: plugin.ModeCall,
+			MaxWorkers:   4, // 同插件并发上限（防止面板批量操作瞬间拉起一堆进程）
 		},
 		Capabilities: meta.Capabilities{
 			Control:      []string{"models.list", "config.get", "config.set", "config.schema", "accounts.list", "credits.get", "stats.get", "health.check", "ping"},
@@ -50,26 +48,25 @@ func Manifest() meta.Manifest {
 		Icon:        "custom",
 		Color:       "#7c8cf8",
 		Description: "自定义 OpenAI 兼容 API 端点（API Key 认证）",
+		// 不声明 UI slot：本插件的全部功能就在宿主「账号管理 → ＋ 自定义模型」的 Provider 列表里。
+		// 仪表盘/配置界面是插件的**可选**能力（W3-61 修订），没有真实内容就不该占一个标签。
 	}
 }
 
-// Serve 运行插件（call 或 stdio 两种形态，共用同一份方法表）。
+// Serve 运行插件（唯一形态 call，W3-65）。
 //
 // data 是插件数据目录（<data>/{auths,logs,stat} 的父目录）；统计流水落 <data>/stat。
-func Serve(ctx context.Context, mode, data string, in io.Reader, out io.Writer) error {
+func Serve(ctx context.Context, data string, in io.Reader, out io.Writer) error {
 	r := registry(data)
-	switch mode {
-	case plugin.ModeCall:
-		return r.ServeOnce(ctx, in, out)
-	default:
-		return r.ServeStdio(ctx, in, out)
-	}
+	// W3-59：请求/响应落盘（WW3_TRACE=1 时生效），联调复盘看「core 发了什么 / 我们回了什么」。
+	r.SetTrace(cli.Trace(data, PluginID))
+	return r.ServeOnce(ctx, in, out)
 }
 
 // registry 组装完整方法表（两种运行形态共用）。
 func registry(data string) *plugin.Registry {
 	r := plugin.New()
-	st := stat.Open(data) // data 为空则返回 nil：统计静默缺失，不影响对话（fail-open）
+	st := stat.OpenFor(data, PluginID) // W3-58：统计平铺到 <data>/stats/plugin@<id>@<day>.jsonl
 	r.Lifecycle(Manifest())
 	r.Handle("config.schema", func(ctx context.Context, _ Raw) (Raw, *Err) {
 		return mustJSON(configSchema()), nil

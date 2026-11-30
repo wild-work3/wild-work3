@@ -1,0 +1,154 @@
+/* wild-work3 宿主框架样式（gateway 提供）：导航 + iframe 容器 */
+:root {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --panel: #171a21;
+  --panel2: #1e222b;
+  --border: #2a2f3a;
+  --border-strong: #3a4252;
+  --text: #e6e6e6;
+  --text-2: #b9c0cd;
+  --muted: #8b93a3;
+  --overlay: rgba(4, 6, 10, .66);
+  --shadow: 0 10px 30px rgba(0, 0, 0, .45);
+  --primary: #5B8FF9;
+  --primary-strong: #3f77e8;
+  --primary-soft: rgba(91, 143, 249, .16);
+  --warn: #FA8C16;
+  --ok: #52C41A;
+  --danger: #FF4D4F;
+}
+html[data-mode="light"] {
+  color-scheme: light;
+  --bg: #f5f6f8;
+  --panel: #ffffff;
+  --panel2: #f0f2f5;
+  --border: #e3e6eb;
+  --border-strong: #d0d5dd;
+  --text: #1f2329;
+  --text-2: #4a5261;
+  --muted: #8a93a3;
+  --overlay: rgba(20, 24, 30, .4);
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; background: var(--bg); color: var(--text);
+  font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
+}
+#app { display: flex; flex-direction: column; height: 100vh; }
+
+/* 顶栏 */
+.topbar {
+  display: flex; align-items: center; gap: 16px; padding: 10px 16px;
+  background: var(--panel); border-bottom: 1px solid var(--border); flex: 0 0 auto;
+}
+.brand { display: flex; align-items: center; gap: 10px; }
+.logo { width: 32px; height: 32px; border-radius: 7px; }
+.brand-text .title { font-weight: 600; font-size: 15px; }
+.brand-text .ver { color: var(--muted); font-size: 12px; }
+.brand-text .sub { color: var(--muted); font-size: 12px; }
+.top-info { display: flex; gap: 18px; margin-left: auto; }
+.info-cell { display: flex; flex-direction: column; font-size: 12px; color: var(--muted); }
+.info-value { font-size: 12px; color: var(--text-2); background: var(--panel2); padding: 1px 8px; border-radius: 4px; }
+.top-icons { display: flex; gap: 6px; }
+.icon-link {
+  width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 6px; cursor: pointer; color: var(--muted); font-size: 15px; user-select: none;
+}
+.icon-link:hover { background: var(--panel2); color: var(--text); }
+
+/* 主面板 */
+.panel { flex: 1 1 auto; display: flex; flex-direction: column; overflow: hidden; }
+.main-tabs {
+  display: flex; gap: 4px; padding: 8px 16px 0; flex: 0 0 auto;
+  background: var(--panel); border-bottom: 1px solid var(--border); overflow-x: auto;
+}
+.mtab {
+  border: none; background: none; color: var(--text-2); padding: 7px 14px; cursor: pointer;
+  font-size: 14px; border-radius: 6px 6px 0 0; white-space: nowrap;
+}
+.mtab:hover { color: var(--text); background: var(--panel2); }
+.mtab.active { color: var(--primary); background: var(--bg); font-weight: 600; }
+
+/* iframe 容器 */
+.frame-wrap { position: relative; flex: 1 1 auto; overflow: hidden; background: var(--bg); }
+.frame { width: 100%; height: 100%; border: none; display: block; }
+.frame-loading {
+  position: absolute; inset: 0; display: flex; flex-direction: column; gap: 12px;
+  align-items: center; justify-content: center; background: var(--bg); z-index: 2;
+}
+.spinner {
+  width: 30px; height: 30px; border: 3px solid var(--border); border-top-color: var(--primary);
+  border-radius: 50%; animation: spin .8s linear infinite;
+}
+@keyframes spin { to { transform: rotate(360deg); } }
+.load-text { color: var(--muted); font-size: 13px; }
+.frame-error {
+  position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+  background: var(--bg); color: var(--danger); padding: 20px; text-align: center; z-index: 2;
+}
+
+/* 设置 overlay */
+.overlay {
+  position: fixed; inset: 0; background: var(--overlay); display: flex; align-items: center;
+  justify-content: center; z-index: 100; padding: 24px;
+}
+.overlay.hidden { display: none; }
+.overlay-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); width: 100%; }
+.overlay-box.wide { max-width: 900px; }
+/* 设置窗口固定可用高度，标题/标签/操作栏占位后把余量交给 iframe。 */
+#settingsOverlay .overlay-box {
+  display: flex; flex-direction: column;
+  height: min(760px, calc(100vh - 48px));
+  height: min(760px, calc(100dvh - 48px));
+}
+.overlay-box.narrow { max-width: 420px; }
+.overlay-box h3 { margin: 0; padding: 14px 18px; border-bottom: 1px solid var(--border); font-size: 15px; }
+.ov-body { padding: 16px 18px; max-height: 70vh; overflow-y: auto; }
+.ov-actions { padding: 12px 18px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 8px; }
+.ov-note { color: var(--muted); font-size: 13px; margin: 6px 0; }
+.ov-tip { color: var(--muted); font-size: 13px; margin: 6px 0; }
+.ov-tip.danger { color: var(--danger); }
+label { display: block; margin: 8px 0; color: var(--text-2); font-size: 13px; }
+.ipt {
+  width: 100%; padding: 7px 10px; margin-top: 4px; background: var(--panel2); color: var(--text);
+  border: 1px solid var(--border); border-radius: 6px; font-size: 13px; outline: none;
+}
+.ipt:focus { border-color: var(--primary); }
+.btn {
+  padding: 7px 16px; border: 1px solid var(--border); background: var(--panel2); color: var(--text);
+  border-radius: 6px; cursor: pointer; font-size: 13px;
+}
+.btn:hover { border-color: var(--border-strong); }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn.primary:hover { background: var(--primary-strong); }
+.btn.small { padding: 4px 10px; font-size: 12px; }
+.settabs { padding: 8px 16px 0; }
+.setframe { min-height: 0; flex: 1 1 auto; }
+
+/* 外观主题弹层（与 core 面板同形，保证两边看起来是一个东西） */
+.seg { display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.seg-btn { padding: 6px 14px; background: var(--panel2); border: none; color: var(--muted); cursor: pointer; }
+.seg-btn.active { background: var(--primary); color: #fff; }
+.theme-accents { display: grid; grid-template-columns: repeat(auto-fill, minmax(78px, 1fr)); gap: 8px; }
+.theme-swatch { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 10px 6px; border: 1px solid var(--border); border-radius: 8px; cursor: pointer; background: var(--panel2); font-size: 12px; color: var(--muted); transition: border-color .15s ease, color .15s ease; }
+.theme-swatch:hover { border-color: var(--border-strong); color: var(--text); }
+.theme-swatch.active { border-color: var(--primary); color: var(--text); box-shadow: 0 0 0 1px var(--primary-soft); }
+.theme-swatch .dot { width: 22px; height: 22px; border-radius: 50%; box-shadow: inset 0 0 0 1px rgba(128, 128, 128, .35); }
+
+/* toast */
+.toast-wrap { position: fixed; top: 16px; right: 16px; z-index: 200; display: flex; flex-direction: column; gap: 8px; }
+.toast {
+  padding: 9px 14px; background: var(--panel2); border: 1px solid var(--border-strong);
+  border-radius: 8px; color: var(--text); font-size: 13px; box-shadow: var(--shadow);
+}
+.toast.ok { border-color: var(--ok); }
+.toast.err { border-color: var(--danger); }
+.hidden { display: none !important; }
+/* hidden 属性必须永远生效：.frame-error / label 等自带 display 的规则会盖掉浏览器的默认 [hidden]{display:none}，
+   表现是「错误遮罩一直盖在 iframe 上，页面一片空白」。不要删这条，也不要靠给各组件加 !important 解决。 */
+[hidden] { display: none !important; }
+.help-content h4 { margin: 10px 0 6px; }
+.help-content .risk { color: var(--warn); }
+.help-content code { background: var(--panel2); padding: 1px 6px; border-radius: 4px; }

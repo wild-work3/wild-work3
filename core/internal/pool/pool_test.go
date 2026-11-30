@@ -24,6 +24,45 @@ func newPoolAt(at time.Time) *Pool {
 	return p
 }
 
+func TestPickStickyYieldsToExpiringToday(t *testing.T) {
+	p, cur := newClockPool(t, time.Minute, 12*time.Hour)
+	p.Upsert(Entry{UID: "later", ChannelID: "ch", ExpireAt: "2026-01-03"})
+	if got := p.PickSticky("ch", "m", nil); got == nil || got.UID != "later" {
+		t.Fatalf("initial pick = %+v", got)
+	}
+	p.NoteSuccess("later", "ch")
+	p.Upsert(Entry{UID: "today", ChannelID: "ch", ExpireAt: "2026-01-01"})
+	if got := p.PickSticky("ch", "m", nil); got == nil || got.UID != "today" {
+		t.Fatalf("today should take priority, got %+v", got)
+	}
+	if st := p.sticky["ch"]; st.uid != "today" || st.reqCount != 0 {
+		t.Fatalf("sticky not rebuilt: %+v", st)
+	}
+	// 今日到期账号不可用时不得抢占。
+	p.ClearSticky("ch")
+	p.Cooldown("today", "m", CoolSoft)
+	if got := p.PickSticky("ch", "m", nil); got == nil || got.UID != "later" {
+		t.Fatalf("cooling account selected: %+v", got)
+	}
+	*cur = cur.Add(24 * time.Hour)
+	if got := p.PickSticky("ch", "m", nil); got == nil || got.UID != "later" {
+		t.Fatalf("expired account selected: %+v", got)
+	}
+}
+
+func TestPickStickyBothExpireTodayKeepsSticky(t *testing.T) {
+	p, _ := newClockPool(t, time.Minute, 12*time.Hour)
+	p.Upsert(Entry{UID: "z", ChannelID: "ch", ExpireAt: "2026-01-01"})
+	if got := p.PickSticky("ch", "m", nil); got == nil || got.UID != "z" {
+		t.Fatalf("initial pick = %+v", got)
+	}
+	p.Upsert(Entry{UID: "a", ChannelID: "ch", ExpireAt: "2026-01-01"})
+	p.NoteSuccess("z", "ch")
+	if got := p.PickSticky("ch", "m", nil); got == nil || got.UID != "z" {
+		t.Fatalf("both expire today: lost sticky, got %+v", got)
+	}
+}
+
 func TestCooldownResetsErrCount(t *testing.T) {
 	p, _ := newClockPool(t, time.Minute, 12*time.Hour)
 	p.Upsert(Entry{UID: "u1@ch", ChannelID: "ch"})

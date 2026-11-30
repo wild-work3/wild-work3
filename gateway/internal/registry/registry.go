@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -23,10 +24,12 @@ import (
 const SchemaVersion = 2
 
 // 注册文件的 `type` 取值（W3-48：类型写在文件内，不从文件名推断）。
+//
+// 插槽制（无 channel/hook 分类）：普通插件**不再写 type**（留空即可），身份由 manifest 的
+// 能力声明决定；只有 `main`（主程序包）保留 type 字段，以与普通插件区分。
 const (
-	TypeChannel = "channel"
-	TypeHook    = "hook"
-	TypeMain    = "main"
+	TypePlugin = "plugin" // 普通插件（默认；可省略）
+	TypeMain   = "main"
 )
 
 // 发布页基址。Options.GitHub 可覆盖（离线夹具/mock 上游用），生产环境保持缺省。
@@ -118,22 +121,18 @@ func orAny(s string) string {
 	return s
 }
 
-// ExeName 按官方样板约定推一个可执行文件名（`<id>-ext.exe` / `<id>-hook.exe`，非 Windows 无后缀）。
+// ExeName 按官方样板约定推一个可执行文件名（`<id>.exe` / `<id>`，非 Windows 无后缀）。
 //
 // Deprecated: 这**不是契约**（用户 m00634/m00642）。插件包内可执行文件叫什么完全自由
 // （反例：`chatgpt-cli` 包内是 `chatgpt-cli`，`chatglm-cli` 包内是 `chatglm-cli`），
 // 身份以 `manifest.id` 为准。安装路径（store.Install）本来就不校验文件名，
-// core 侧靠 resolveExe 的三级解析（约定名 → 裸 id → 目录扫描）去发现。
+// core 侧靠目录扫描与 entry.json 去发现。
 // 任何需要用“包内实际文件名”的地方都应从 zip 目录项或 Discover 结果取，不要用本方法猜。
 func (p PluginEntry) ExeName() string {
-	sfx := "-ext"
-	if p.Type == TypeHook {
-		sfx = "-hook"
-	}
 	if runtime.GOOS == "windows" {
-		return p.ID + sfx + ".exe"
+		return p.ID + ".exe"
 	}
-	return p.ID + sfx
+	return p.ID
 }
 
 // PlatformOK 该版本条目是否适用于当前平台（省略 = 通用）。
@@ -203,12 +202,14 @@ func ParseFile(file string, b []byte) (PluginEntry, []FileError, error) {
 	if p.ID != want {
 		return p, nil, fmt.Errorf("id 与文件名不符: 文件名 %s 声明 %s", want, p.ID)
 	}
+	// 普通插件不再区分 channel/hook（插槽制）；type 留空视同 plugin，只有 main 必须显式。
+	if p.Type == "" {
+		p.Type = TypePlugin
+	}
 	switch p.Type {
-	case TypeChannel, TypeHook, TypeMain:
-	case "":
-		return p, nil, fmt.Errorf("缺 type 字段（channel|hook|main）")
+	case TypePlugin, TypeMain:
 	default:
-		return p, nil, fmt.Errorf("type 非法: %q（只允许 channel|hook|main）", p.Type)
+		return p, nil, fmt.Errorf("type 非法: %q（只允许 plugin|main，普通插件可省略）", p.Type)
 	}
 	if strings.TrimSpace(p.Name) == "" {
 		return p, nil, fmt.Errorf("缺 name 字段")
@@ -272,10 +273,17 @@ func checkFileName(s string) error {
 	if strings.ContainsAny(t, "/\\") || t == "." || t == ".." {
 		return fmt.Errorf("file 只能是文件名，不能含路径: %q", s)
 	}
-	if !strings.HasSuffix(strings.ToLower(t), ".zip") {
-		return fmt.Errorf("file 必须是 .zip 包: %q", s)
+	// W3-58：允许裸二进制（单二进制插件）与 .zip（多文件/解释器插件）。
+	// 只要扩展名是「可执行/包」这一类，就不再要求必须打 zip。
+	low := strings.ToLower(t)
+	switch {
+	case strings.HasSuffix(low, ".zip"),
+		strings.HasSuffix(low, ".exe"), strings.HasSuffix(low, ".bat"), strings.HasSuffix(low, ".cmd"),
+		strings.HasSuffix(low, ".sh"),
+		filepath.Ext(low) == "": // 无后缀（Linux/macOS 原生二进制）
+		return nil
 	}
-	return nil
+	return fmt.Errorf("file 必须是裸可执行文件或 .zip 包: %q", s)
 }
 
 // NormalizeRepo 把 `https://github.com/o/r` / `github.com/o/r` / `o/r` 统一成 `o/r`。

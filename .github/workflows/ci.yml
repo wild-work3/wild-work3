@@ -1,0 +1,82 @@
+name: ci
+
+# 日常构建/自测：push 与 PR 都跑。
+# 与 release.yml 的分工：这里只验「能编译、能过单测、四个二进制 + 三个包都能编出来」，
+# 打 tag 时才做产物发布。交叉编译暴露的问题（cgo、平台专用符号、文件名大小写）
+# 在本地一次只能发现一个，矩阵里一次全暴露。
+#
+# 注意（相对旧版 dev 仓库 build.yml 的取舍，W3-71 后核实）：
+#   * 不写 `-H windowsgui`：gateway 是「托盘 + CLI」混合，隐藏控制台会让 serve/chat/status 命令无输出；
+#   * 不动态生成 rsrc syso：`gateway/rsrc_windows_amd64.syso` 已提交进仓，windows/amd64 交叉编译自动链接；
+#   * 不打包 .app/.dmg、不发 dev-build 预发布：本仓是 CLI 二进制 + 插件包，正式发版走 tag；
+#   * checkout 不写 ref：默认分支就是 main，不存在旧版「master/dev」双分支硬编码问题。
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['v*']       # tag 交给 release.yml，避免同一提交跑两遍
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # 单测只需一个平台（纯 Go 无平台分支代码）
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: go test
+        run: go test ./...
+
+  # 六个发布目标都要编得过：四个二进制 + main.zip + 两个样板插件包。
+  # darwin 用 macOS runner：gateway 的 macOS 托盘依赖 systray 的 cgo（Cocoa），
+  # 只能在 macOS 上原生编译；其余平台纯 Go，ubuntu 交叉编译即可。
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: windows/amd64
+            os: ubuntu-latest
+          - target: windows/arm64
+            os: ubuntu-latest
+          - target: linux/amd64
+            os: ubuntu-latest
+          - target: linux/arm64
+            os: ubuntu-latest
+          - target: darwin/amd64
+            os: macos-latest
+          - target: darwin/arm64
+            os: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: 构建（含出包）${{ matrix.target }}
+        run: bash build.sh --zip --target "${{ matrix.target }}"
+
+      - name: 产物齐备检查
+        run: |
+          set -euo pipefail
+          os="${TARGET%%/*}"; arch="${TARGET##*/}"
+          # 三个包：main.zip（core + 两样板）+ 两个样板插件包，缺一不可
+          n=$(ls dist/*.zip 2>/dev/null | wc -l)
+          [ "$n" -eq 3 ] || { echo "期望 3 个 zip（main + custom-api + agent），实际 $n 个"; ls -l dist; exit 1; }
+          # 每个包名必须带平台后缀（W3-55）：同名会让后传的覆盖先传的
+          for z in dist/*.zip; do
+            case "$z" in
+              *"-$os-$arch.zip") ;;
+              *) echo "包名缺平台后缀: $(basename "$z")"; exit 1 ;;
+            esac
+          done
+          echo "ok: $(ls dist/*.zip | xargs -n1 basename | tr '\n' ' ')"
+        env:
+          TARGET: ${{ matrix.target }}

@@ -5,7 +5,6 @@
 //	custom-api-ext.exe <command> --data <dir> [--switch value ...]
 //
 //	call      协议本体：stdin 读一帧 invoke → 事件 + result → 退出（core 的调用方式）
-//	stdio     协议本体：JSONL RPC 循环直到 EOF（自测/调试）
 //	manifest  输出 manifest.json
 //	ping      控制面逐项自检
 //	models    拉模型列表
@@ -28,12 +27,13 @@ import (
 
 func main() {
 	app := cli.NewApp("custom-api-ext", "自定义 OpenAI 兼容 API 渠道插件", "call")
+	channelManifest := channel.Manifest()
+	app.SetManifestVersion(channelManifest.ID, channelManifest.Version,
+		channelManifest.Protocol.Min, channelManifest.Protocol.Max) // --version 自报身份（W3-57）
 
 	// ---- 协议本体 ----
 	cCall := app.Cmd("call", "协议本体：一次性执行一条 invoke（core 的调用方式）")
 	pCall := cCall.Str("data", "", "插件数据目录（缺省 $WW3_DATA，再缺省 exe 目录）")
-	cStdio := app.Cmd("stdio", "协议本体：JSONL RPC 循环直到 stdin EOF（自测/调试）")
-	pStdio := cStdio.Str("data", "", "插件数据目录")
 	cManifest := app.Cmd("manifest", "输出 manifest.json")
 	pManOut := cManifest.Str("out", "", "写到文件（缺省打到 stdout）")
 
@@ -61,8 +61,6 @@ func main() {
 	switch cmd.CmdName() {
 	case "call":
 		dataFlag = *pCall
-	case "stdio":
-		dataFlag = *pStdio
 	case "manifest":
 		dataFlag = ""
 	case "ping":
@@ -73,15 +71,19 @@ func main() {
 		dataFlag = *nChat.data
 	}
 	data := cli.ResolveData(dataFlag)
-	channel.Log, _ = cli.NewLogger("custom-api", cli.LogPath(data, "custom-api"))
-	if channel.Log != nil {
-		defer channel.Log.Close()
+	// manifest 是纯元数据命令（安装对表会跑它，且不带 --data），不为它建日志目录，
+	// 否则日志会落到 exe 所在目录、污染安装树（W3-58）。
+	if cmd.CmdName() != "manifest" {
+		channel.Log, _ = cli.NewLogger("custom-api", cli.LogPath(data, "custom-api"))
+		if channel.Log != nil {
+			defer channel.Log.Close()
+		}
 	}
 
 	switch cmd.CmdName() {
-	case plugin.ModeCall, plugin.ModeStdio:
-		// 协议本体：call 由 core 用；stdio 供自测/调试反复调用同一进程。
-		if err := channel.Serve(context.Background(), cmd.CmdName(), data, os.Stdin, os.Stdout); err != nil {
+	case "call":
+		// 唯一协议形态（W3-65：stdio 已删除）。
+		if err := channel.Serve(context.Background(), data, os.Stdin, os.Stdout); err != nil {
 			fail("%s 退出: %v", cmd.CmdName(), err)
 		}
 	case "manifest":

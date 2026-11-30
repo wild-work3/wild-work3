@@ -48,8 +48,8 @@ var bypassNote = "see package comment"
 
 // HookSpec 一个参与本请求的拦截器实例。
 type HookSpec struct {
-	ID       string         // 实例 ID（如 loopguard-1），用于日志与插件侧区分
-	PluginID string         // 插件 ID（如 loopguard）
+	ID       string         // 实例 ID（如 agent-1），用于日志与插件侧区分
+	PluginID string         // 插件 ID（如 agent）
 	Order    int            // 链上顺序（小→大，旧版 hooks[].order 语义）
 	Config   map[string]any // 该实例的插件专属配置（阈值等）
 	// FailOpen 决定启动失败/收尾失败时是跳过该层（true）还是中断请求（false）。
@@ -138,7 +138,7 @@ func prepareView(req *chat.GenerateRequest) *chat.GenerateRequest {
 //
 // 语义：请求正向穿过链（H0 先改，Hn 后改，每层看到上一层的结果）。
 // 任一 hook 返回错误 = 拒绝请求（fail-closed），渠道 worker 不会启动。
-// 未声明 prepare 能力的 hook 被跳过（保持向后兼容：loopguard 不受影响）。
+// 未声明 prepare 能力的 hook 被跳过（保持向后兼容：agent-hook 不受影响）。
 //
 // 时序：必须在 RunHooks（响应流水线）之前完成——prepare 改的是入站请求，
 // 响应的流水线要在改写后的请求发出后才开始。

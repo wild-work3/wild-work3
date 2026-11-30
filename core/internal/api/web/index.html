@@ -170,7 +170,8 @@
       <div class="overlay-box wide">
         <h3>设置</h3>
         <div class="ov-body">
-          <div class="ov-note">① 接口与鉴权（gateway）</div>
+          <div id="coreGatewaySettings">
+          <div class="ov-note">接口与鉴权</div>
           <div class="field-row cols-3">
             <label>监听主机<select id="setHost" class="ipt">
               <option value="127.0.0.1">127.0.0.1（本机）</option>
@@ -190,8 +191,11 @@
           </div>
           <div class="ov-tip danger" id="listenRiskTip" hidden>⚠️ 监听 0.0.0.0 时必须设置管理口令，否则局域网内任何设备都可访问本 API 与账号管理。</div>
           <label><input type="checkbox" id="setAutostart"> 开机自启（Windows 登录时自动启动）</label>
+          <button class="btn primary" id="setSave">保存接口与鉴权</button>
+          </div>
 
-          <div class="ov-note">② 模型路由（core）</div>
+          <div id="coreAdvancedSettings" class="settings-cards">
+          <section class="settings-card"><div class="ov-note">模型路由</div>
           <div class="field-row">
             <label>默认渠道<select id="setDefaultChannel" class="ipt"></select></label>
             <label>封顶 tokens<input id="setMaxTok" class="ipt" type="number" min="0" placeholder="0 = 不限"></label>
@@ -200,42 +204,46 @@
             <textarea id="setModelMap" class="ipt" rows="4"></textarea></label>
           <div class="hint" id="mapSummary"></div>
 
-          <div class="ov-note">③ 自动签到与开关（core）</div>
+          </section>
+          <section class="settings-card"><div class="ov-note">自动签到与开关</div>
           <label>签到时间（本地时区，可多个）<span class="time-list" id="checkinList"></span></label>
           <div class="field-inline">
             <input id="checkinNew" class="ipt" type="time" step="60" style="width:auto">
             <button class="btn small" id="btnAddCheckin">＋ 时间</button>
           </div>
           <label><input type="checkbox" id="setLoopGuard"> 思考链防癫（流式检测思考链复读/空转，命中即中断返回错误）</label>
-          <label><input type="checkbox" id="setBodyLog"> 请求体摘要（写入 data/ledger/body-trace-*.jsonl）</label>
 
-          <div class="ov-note">④ 备用上游通道（core）</div>
-          <label>备用代理（http/https/socks5，留空=关闭）<input id="setProxy" class="ipt" placeholder="http://127.0.0.1:10809"></label>
-          <div class="hint">全局只配一个；不参与常规请求，仅渠道命中地区拒绝时自动取用。</div>
+          </section>
+          <section class="settings-card"><div class="ov-note">备用上游通道</div>
+          <div class="field-inline proxy-heading"><span>备用代理（http/https/socks5）</span><label><input type="checkbox" id="setProxyEnabled"> 启用</label></div>
+          <input id="setProxy" class="ipt" placeholder="http://127.0.0.1:10809">
+          <div class="hint">关闭时保留地址。备用出口自动切换尚未接入请求链路；需要代理时请在渠道配置中设置。</div>
 
-          <div class="ov-note">⑤ 模型降级链（core）</div>
+          </section>
+          <section class="settings-card"><div class="ov-note">模型降级链</div>
           <label>规则（原模型 = 备胎1,备胎2；原模型在该渠道全部账号限流冷却时按顺序尝试）
             <textarea id="setFallback" class="ipt" rows="3"></textarea></label>
 
-          <div class="ov-note">⑥ 思考强度（core）</div>
+          </section>
+          <section class="settings-card"><div class="ov-note">思考强度</div>
           <label>注入映射（模型 = 档位；* 为全局默认；客户端显式传了 reasoning_effort 的一律不覆盖）
             <textarea id="setEfforts" class="ipt" rows="3"></textarea></label>
 
-          <div class="ov-note">⑦ 请求改写规则（config.json 的 rules 段，W3-35）</div>
+          </section>
+          <section class="settings-card"><div class="ov-note">请求改写规则</div>
           <div class="hint">默认规则集（developer→system + 出站脱敏）内嵌在程序里，无需填写。此处只需写「覆盖」：
             给对象 = 改该规则的字段，给 <code>{}</code> = 删除该默认规则，新 ID = 追加。
-            带 <code>scope.channels</code> 的规则只在指定渠道生效（core 侧 Pass B），否则在网关路由前对全部请求生效。</div>
+            带 <code>scope.channels</code> 的规则只在指定渠道生效，否则对全部请求生效。</div>
           <label>用户覆盖段（JSON，留空 = 全默认）
             <textarea id="setRules" class="ipt mono" rows="8" placeholder='{"rules":{"sanitize.cc-kv":{},"my.rule":{"kind":"regex","regex":"foo","replacement":"bar","anchor":"foo","order":900}}}'></textarea></label>
           <div class="field-inline">
             <button class="btn small" id="btnRulesReload">重新载入</button>
             <span class="hint" id="rulesSummary"></span>
           </div>
+          </section>
+          </div>
         </div>
-        <div class="ov-actions">
-          <button class="btn" id="setCancel">取消</button>
-          <button class="btn primary" id="setSave">保存</button>
-        </div>
+        <div class="ov-actions"><button class="btn" id="setCancel">关闭</button></div>
       </div>
     </div>
 

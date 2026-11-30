@@ -60,6 +60,10 @@ func main() {
 	uplugins := cUsage.Str("plugins", defaultPluginsDir(), "插件目录")
 	days := cUsage.Int("days", 1, "统计天数")
 
+	cManifest := app.Cmd("manifest", "聚合所有已安装插件的 manifest（spawn 各插件 manifest，无捷径）")
+	mfdata := cManifest.Str("data", defaultDataDir(), "数据目录")
+	mfplugins := cManifest.Str("plugins", defaultPluginsDir(), "插件目录")
+
 	// core 可被 gateway 自动替换，本行只给人工排障用（版本与 /api/health 同源）。
 	app.SetVersion(func() string {
 		return fmt.Sprintf("ww3-core %s｜IPC 协议 1｜升级由 gateway 承担（重命名当前 exe 后放入新文件）", coreVersion)
@@ -87,6 +91,8 @@ func main() {
 		dd, pp = *chdata, *chplugins
 	case "usage":
 		dd, pp = *udata, *uplugins
+	case "manifest":
+		dd, pp = *mfdata, *mfplugins
 	}
 
 	// 路径一律绝对化：相对 --plugins 会让插件 spawn 的 fork/exec 在插件子进程里找不到文件
@@ -114,6 +120,8 @@ func main() {
 		runChannels(app2)
 	case "usage":
 		runUsage(app2, *days)
+	case "manifest":
+		runManifest(app2)
 	default:
 		app2.runServe()
 	}

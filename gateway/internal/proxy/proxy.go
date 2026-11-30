@@ -23,13 +23,18 @@ func (p *Proxy) Handler() http.Handler {
 		path := r.URL.Path
 		switch {
 		case strings.HasPrefix(path, "/core/"):
-			// /core/* → core 的 /api/*
+			// /core/* → core：/core/ui/* → core 的 /ui/*（页面资源），其余 → core 的 /api/*（管理 API）。
 			target := *p.CoreURL
+			rest := strings.TrimPrefix(path, "/core")
+			upath := "/api" + rest
+			if strings.HasPrefix(rest, "/ui/") {
+				upath = rest // 页面与静态资源走 core 的 /ui/*
+			}
 			rp := &httputil.ReverseProxy{
 				Rewrite: func(pr *httputil.ProxyRequest) {
 					pr.Out.URL.Scheme = target.Scheme
 					pr.Out.URL.Host = target.Host
-					pr.Out.URL.Path = "/api" + strings.TrimPrefix(pr.In.URL.Path, "/core")
+					pr.Out.URL.Path = upath
 					pr.Out.Host = target.Host
 					pr.Out.Header.Set("X-WW3-Upstream", "core")
 				},
@@ -40,26 +45,43 @@ func (p *Proxy) Handler() http.Handler {
 			}
 			rp.ServeHTTP(w, r)
 		case strings.HasPrefix(path, "/ext/"):
-			// /ext/<plugin_id>/... → 插件 UI
+			// /ext/<plugin_id>/... → 插件 serve（UI 平台化）
 			rest := strings.TrimPrefix(path, "/ext/")
 			id := rest
 			if i := strings.Index(rest, "/"); i >= 0 {
 				id = rest[:i]
 			}
+			if id == "" || strings.ContainsAny(id, "\\?") {
+				http.Error(w, "非法插件 ID", http.StatusBadRequest)
+				return
+			}
 			if p.ExtURL == nil {
 				http.Error(w, "插件 UI 未启用", http.StatusNotFound)
 				return
 			}
+			// /ext/<id>（无尾斜杠）→ 308 到尾斜杠，让页面内相对路径按目录语义解析
+			if strings.TrimPrefix(path, "/ext/"+id) == "" {
+				http.Redirect(w, r, "/ext/"+id+"/"+preserveQuery(r), http.StatusPermanentRedirect)
+				return
+			}
 			target := p.ExtURL(id)
 			if target == nil {
-				http.Error(w, "插件未声明自定义 UI: "+id, http.StatusNotFound)
+				http.Error(w, "插件未声明自定义 UI 或未就绪: "+id, http.StatusNotFound)
 				return
+			}
+			// 剥掉 /ext/<id> 后得到插件 HTTP 根下的相对路径（只取路径，丢弃 query 之外的任何拼接）
+			upath := strings.TrimPrefix(path, "/ext/"+id)
+			if upath == "" {
+				upath = "/"
+			}
+			if !strings.HasPrefix(upath, "/") {
+				upath = "/" + upath
 			}
 			rp := &httputil.ReverseProxy{
 				Rewrite: func(pr *httputil.ProxyRequest) {
 					pr.Out.URL.Scheme = target.Scheme
 					pr.Out.URL.Host = target.Host
-					pr.Out.URL.Path = strings.TrimPrefix(pr.In.URL.Path, "/ext/"+id)
+					pr.Out.URL.Path = upath
 					pr.Out.Host = target.Host
 					pr.Out.Header.Set("X-WW3-Upstream", "ext:"+id)
 				},
@@ -107,4 +129,12 @@ func HostOnly(addr string) string {
 		return h
 	}
 	return addr
+}
+
+// preserveQuery 保留原始查询串（重定向时透传）。
+func preserveQuery(r *http.Request) string {
+	if r.URL.RawQuery != "" {
+		return "?" + r.URL.RawQuery
+	}
+	return ""
 }

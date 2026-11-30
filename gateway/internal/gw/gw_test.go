@@ -44,13 +44,13 @@ const tarballKey = "tarball"
 // **刻意不提供 expanded_assets**：W3-49 起定位只需 repo + version + file，
 // 一旦实现里还残留「枚举资产再猜」的代码，这里会 404 立刻暴露。
 type fixture struct {
-	t        *testing.T
-	srv      *httptest.Server
-	mu       sync.Mutex
-	files    map[string][]byte
-	hits     map[string]int
-	reg      map[string]string // 注册文件名 → 内容
-	tags     []string          // 最新在前（atom 是时间倒序）
+	t     *testing.T
+	srv   *httptest.Server
+	mu    sync.Mutex
+	files map[string][]byte
+	hits  map[string]int
+	reg   map[string]string // 注册文件名 → 内容
+	tags  []string          // 最新在前（atom 是时间倒序）
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -179,23 +179,77 @@ func js(t *testing.T, v any) []byte {
 	return b
 }
 
-// pluginZip 打一个合法插件包（manifest.json + exe 壳）。
-func pluginZip(t *testing.T, id, kind, version string) []byte {
+const (
+	echoOff    = "@echo off\r\n"
+	crlf       = "\r\n"
+	shebang    = "#!/bin/sh\ncat <<'EOF'\n"
+	heredocEnd = "\nEOF\n"
+	typePrefix = "type \"%~dp0"
+	typeSuffix = "\""
+)
+
+// fakeManifestExe 在 dir 里造一个**真能跑**的假插件，返回可执行文件路径。
+//
+// W3-58：安装与更新流程都会跑入口的 `manifest` 与注册条目对表，所以夹具不能是几个字节的
+// 假 exe。Windows 上 JSON 直接写进 .cmd 会被 cmd 解析引号/冒号（实测 exit 1），因此内容
+// 落成同目录的 `<stem>.plugin.json`，脚本只负责 type 出来；该资产随包一起发布。
+//
+// 每次调用都会重建资产文件，保证「先造 exe、再拷进包」的顺序总是可用。
+func fakeManifestExe(t *testing.T, dir, name, manifestJSON string) string {
 	t.Helper()
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	base := strings.TrimSuffix(name, filepath.Ext(name))
+	payload := base + ".plugin.json"
+	if err := os.WriteFile(filepath.Join(dir, payload), []byte(manifestJSON+crlf), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		p := filepath.Join(dir, base+".cmd")
+		body := echoOff + typePrefix + payload + typeSuffix + crlf
+		if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	p := filepath.Join(dir, base)
+	body := shebang + manifestJSON + heredocEnd
+	if err := os.WriteFile(p, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+// manifestJSON 拼一个插件 manifest（与真实 manifest 命令输出同形）。
+func manifestJSON(id, version string) string {
 	mj, _ := json.Marshal(map[string]any{
-		"id": id, "kind": kind, "version": version, "name": id,
+		"id": id, "version": version, "name": id,
 		"capabilities": map[string][]string{"control": {"models.list"}, "conversation": {"chat.generate"}},
 	})
-	w, _ := zw.Create("manifest.json")
-	_, _ = w.Write(mj)
-	exe := id + "-ext.exe"
-	if kind == "hook" {
-		exe = id + "-hook.exe"
+	return string(mj)
+}
+
+// pluginZip 打一个合法插件包（W3-58：包内不再有 manifest.json，只有可执行文件与其资产）。
+func pluginZip(t *testing.T, id, version string) []byte {
+	t.Helper()
+	// 先造出真实可运行的假插件（含它依赖的 plugin.json），再把整个目录打进 zip。
+	tmp := t.TempDir()
+	fakeManifestExe(t, tmp, id+"-ext.exe", manifestJSON(id, version))
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	ents, err := os.ReadDir(tmp)
+	if err != nil {
+		t.Fatal(err)
 	}
-	e, _ := zw.Create(exe)
-	_, _ = e.Write([]byte("FAKE-EXE-" + version))
+	for _, e := range ents {
+		body, err := os.ReadFile(filepath.Join(tmp, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, _ := zw.Create(e.Name())
+		_, _ = w.Write(body)
+	}
 	_ = zw.Close()
 	return buf.Bytes()
 }
@@ -208,17 +262,27 @@ func mainZip(t *testing.T, core []byte, bundled bool) []byte {
 	w, _ := zw.Create("ww3-core.exe")
 	_, _ = w.Write(core)
 	if bundled {
-		for _, id := range []string{"custom-api-ext", "loopguard-hook"} {
-			kind := "channel"
-			if strings.HasSuffix(id, "-hook") {
-				kind = "hook"
-			}
-			mj, _ := json.Marshal(map[string]any{"id": strings.TrimSuffix(strings.TrimSuffix(id, "-ext"), "-hook"),
-				"kind": kind, "version": "1.0.0", "name": id})
+		for _, id := range []string{"custom-api-ext", "agent-hook"} {
+			pid := strings.TrimSuffix(strings.TrimSuffix(id, "-ext"), "-hook")
+			mj, _ := json.Marshal(map[string]any{"id": pid, "version": "1.0.0", "name": id})
 			m, _ := zw.Create(id + ".manifest.json")
 			_, _ = m.Write(mj)
-			e, _ := zw.Create(id + ".exe")
-			_, _ = e.Write([]byte("BUNDLED-" + id))
+			// 包内 exe 也要真能跑 manifest（InstallLocal 会对表）
+			// 包内 exe 也要真能跑 manifest（InstallLocal 会对表）：用独立子目录避免 plugin.json 撞名
+			sub := filepath.Join(t.TempDir(), id)
+			fakeManifestExe(t, sub, id+".exe", string(mj))
+			ents, err := os.ReadDir(sub)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, ent := range ents {
+				body, err := os.ReadFile(filepath.Join(sub, ent.Name()))
+				if err != nil {
+					t.Fatal(err)
+				}
+				w, _ := zw.Create(ent.Name())
+				_, _ = w.Write(body)
+			}
 		}
 	}
 	_ = zw.Close()
@@ -319,10 +383,10 @@ func decodeList(t *testing.T, rr *httptest.ResponseRecorder) []map[string]any {
 
 func TestStoreListAndInstall(t *testing.T) {
 	f := newFixture(t)
-	pkg := pluginZip(t, "demo", "channel", "1.2.0")
-	f.addPlugin("demo", "channel", "1.2.0", pkg, nil)
+	pkg := pluginZip(t, "demo", "1.2.0")
+	f.addPlugin("demo", "plugin", "1.2.0", pkg, nil)
 	// 再放一个未安装的（商店要能列出没装的）
-	f.addPlugin("hooked", "hook", "0.3.0", pluginZip(t, "hooked", "hook", "0.3.0"), nil)
+	f.addPlugin("hooked", "plugin", "0.3.0", pluginZip(t, "hooked", "0.3.0"), nil)
 
 	e := newEnv(t, f)
 
@@ -335,7 +399,7 @@ func TestStoreListAndInstall(t *testing.T) {
 		byID[it["plugin_id"].(string)] = it
 	}
 	it := byID["demo"]
-	if it == nil || it["latest"] != "1.2.0" || it["kind"] != "channel" {
+	if it == nil || it["latest"] != "1.2.0" || it["type"] != "plugin" {
 		t.Fatalf("条目形状不对: %v", it)
 	}
 	if it["installed"] != false || it["installable"] != true {
@@ -350,8 +414,8 @@ func TestStoreListAndInstall(t *testing.T) {
 	if it["catalog_updated_at"] == "" {
 		t.Errorf("必须透出快照时间: %v", it)
 	}
-	if hk := byID["hooked"]; hk == nil || hk["kind"] != "hook" {
-		t.Errorf("hook 类型应从注册文件 type 透出: %v", hk)
+	if hk := byID["hooked"]; hk == nil || hk["type"] != "plugin" {
+		t.Errorf("plugin 类型应从注册文件 type 透出: %v", hk)
 	}
 
 	// 安装
@@ -366,12 +430,10 @@ func TestStoreListAndInstall(t *testing.T) {
 	if !strings.Contains(got["source"].(string), "demo-1.2.0.zip") {
 		t.Errorf("应回命中源（发布页定位出的资产）: %v", got["source"])
 	}
-	ver := filepath.Join(e.root, "plugins", "demo", "1.2.0")
-	if b, err := os.ReadFile(filepath.Join(ver, "manifest.json")); err != nil || !bytes.Contains(b, []byte("demo")) {
-		t.Fatalf("包未落地: %v %s", err, b)
-	}
-	if cur, err := os.ReadFile(filepath.Join(e.root, "plugins", "demo", "current")); err != nil || strings.TrimSpace(string(cur)) != "1.2.0" {
-		t.Fatalf("current 指针没切: %q %v", cur, err)
+	// W3-58：安装目录是单版本裸 `plugins/<id>/`，没有版本子目录、也没有 current 指针。
+	dir := filepath.Join(e.root, "plugins", "demo")
+	if b, err := os.ReadFile(filepath.Join(dir, ".meta.json")); err != nil || !bytes.Contains(b, []byte("1.2.0")) {
+		t.Fatalf("安装元数据未落地: %v %s", err, b)
 	}
 
 	// /gw/plugins 的 latest 只读缓存，不得再打外网
@@ -418,7 +480,7 @@ func TestInstallHardGates(t *testing.T) {
 		{name: "版本不在最近 tag 内", prep: func(f *fixture, pkg []byte) {
 			// 注册文件说 2.0.0，但发布页只有 v1.0.0
 			f.mu.Lock()
-			f.reg["gate.json"] = fmt.Sprintf(`{"schema":2,"id":"gate","type":"channel","name":"g","repo":"%s",
+			f.reg["gate.json"] = fmt.Sprintf(`{"schema":2,"id":"gate","type":"plugin","name":"g","repo":"%s",
 				"versions":[{"version":"2.0.0","file":"gate-2.0.0.zip","sha256":"%s"}]}`, repoSlug, shaHex(pkg))
 			f.flushLocked()
 			f.mu.Unlock()
@@ -427,12 +489,12 @@ func TestInstallHardGates(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f := newFixture(t)
-			pkg := pluginZip(t, "gate", "channel", "1.0.0")
+			pkg := pluginZip(t, "gate", "1.0.0")
 			if c.prep != nil {
-				f.addPlugin("gate", "channel", "1.0.0", pkg, nil)
+				f.addPlugin("gate", "plugin", "1.0.0", pkg, nil)
 				c.prep(f, pkg)
 			} else {
-				f.addPlugin("gate", "channel", "1.0.0", pkg, c.mutate)
+				f.addPlugin("gate", "plugin", "1.0.0", pkg, c.mutate)
 			}
 			e := newEnv(t, f)
 			if c.tweak != nil {
@@ -446,9 +508,9 @@ func TestInstallHardGates(t *testing.T) {
 			if !strings.Contains(msg, c.want) {
 				t.Errorf("错误文案缺 %q: %v", c.want, msg)
 			}
-			// 拒装不得留下 current 指针（装了再说 = 半成品砖）
-			if _, err := os.Stat(filepath.Join(e.root, "plugins", "gate", "current")); err == nil {
-				t.Errorf("拒装后不该有 current")
+			// 拒装不得留下可用目录（装了再说 = 半成品砖）
+			if _, err := os.Stat(filepath.Join(e.root, "plugins", "gate")); err == nil {
+				t.Errorf("拒装后不该留下安装目录")
 			}
 		})
 	}
@@ -477,7 +539,7 @@ func TestDrainBodyConsumesUnread(t *testing.T) {
 
 func TestStoreErrorsExposed(t *testing.T) {
 	f := newFixture(t)
-	f.addPlugin("demo", "channel", "1.0.0", pluginZip(t, "demo", "channel", "1.0.0"), nil)
+	f.addPlugin("demo", "plugin", "1.0.0", pluginZip(t, "demo", "1.0.0"), nil)
 	f.mu.Lock()
 	f.reg["broken.json"] = `{`
 	f.flushLocked()
@@ -573,10 +635,9 @@ func TestUpdatesDownloadApplyRollback(t *testing.T) {
 	if e.halted != 1 || e.started != 1 {
 		t.Errorf("应各调一次 Halt/Start，实得 halted=%d started=%d", e.halted, e.started)
 	}
-	for _, id := range []string{"custom-api", "loopguard"} {
-		cur, err := os.ReadFile(filepath.Join(e.root, "plugins", id, "current"))
-		if err != nil || strings.TrimSpace(string(cur)) != "1.0.0" {
-			t.Fatalf("包内插件 %s 未安装: %q %v", id, cur, err)
+	for _, d := range []string{"custom-api", "agent"} {
+		if _, err := os.Stat(filepath.Join(e.root, "plugins", d)); err != nil {
+			t.Fatalf("包内插件 %s 未安装: %v", d, err)
 		}
 	}
 	if got := decode(t, e.get("/gw/updates/status"))["state"]; got != "applied" {

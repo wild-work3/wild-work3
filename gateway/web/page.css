@@ -1,0 +1,133 @@
+/* gateway 内容页通用样式（插件管理/设置页，经 /gw/ui/* 以 iframe 打开）。
+ *
+ * 这里有一份与 core（main/core/internal/api/web/style.css）/宿主 shell.css 同构的主题令牌：
+ * 内容页不在宿主文档里，CSS 变量不共享，必须自带（改主题令牌请三处同步改）。
+ * 主题跟随由 ui/theme.js 处理（localStorage + message 广播），本文件只定义令牌与组件样式。 */
+:root {
+  color-scheme: dark;
+  --bg: #0f1115;
+  --panel: #171a21;
+  --panel2: #1e222b;
+  --panel3: #242a36;
+  --border: #2a2f3a;
+  --border-strong: #3a4252;
+  --text: #e6e6e6;
+  --text-2: #b9c0cd;
+  --muted: #8b93a3;
+  --overlay: rgba(4, 6, 10, .66);
+  --shadow: 0 10px 30px rgba(0, 0, 0, .45);
+  --primary: #5B8FF9;
+  --primary-strong: #3f77e8;
+  --primary-soft: rgba(91, 143, 249, .16);
+  --warn: #FA8C16;
+  --ok: #52C41A;
+  --danger: #FF4D4F;
+}
+[data-mode="light"] {
+  color-scheme: light;
+  --bg: #f4f6f9;
+  --panel: #ffffff;
+  --panel2: #f3f5f8;
+  --panel3: #e9edf3;
+  --border: #dfe4ec;
+  --border-strong: #c6cedb;
+  --text: #1e2430;
+  --text-2: #454d5e;
+  --muted: #7b8396;
+  --overlay: rgba(22, 28, 40, .40);
+  --shadow: 0 10px 30px rgba(35, 45, 65, .16);
+}
+/* 强调色（与宿主/core 同表：改一处请三处同步） */
+[data-accent="blue"]   { --primary: #5B8FF9; --primary-strong: #3f77e8; --primary-soft: rgba(91, 143, 249, .16); }
+[data-accent="violet"] { --primary: #9254DE; --primary-strong: #7b3fca; --primary-soft: rgba(146, 84, 222, .16); }
+[data-accent="green"]  { --primary: #2FB344; --primary-strong: #23913a; --primary-soft: rgba(47, 179, 68, .16); }
+[data-accent="cyan"]   { --primary: #13A8C2; --primary-strong: #0d8ba2; --primary-soft: rgba(19, 168, 194, .16); }
+[data-accent="orange"] { --primary: #F5822B; --primary-strong: #d96c1a; --primary-soft: rgba(245, 130, 43, .16); }
+[data-accent="rose"]   { --primary: #EB2F96; --primary-strong: #c91f7d; --primary-soft: rgba(235, 47, 150, .16); }
+[data-accent="slate"]  { --primary: #7C8798; --primary-strong: #667080; --primary-soft: rgba(124, 135, 152, .16); }
+
+* { box-sizing: border-box; }
+/* body 不能用 transparent：iframe 的画布默认是白色，暗色主题下外圈会露白（W3-61 反馈 #4） */
+body { margin: 0; padding: 18px 20px 24px; background: var(--bg); color: var(--text); font: 14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; }
+.page { max-width: 980px; margin: 0 auto; }
+h1 { font-size: 17px; margin: 0 0 14px; }
+.settings-group h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--text); }
+.settings-status { min-height: 20px; margin: 4px 0; color: var(--muted); font-size: 12px; }
+.settings-status.error { color: var(--danger); }
+.secret-field { position: relative; }
+.secret-field .ipt { padding-right: 46px; }
+.secret-toggle { position: absolute; right: 4px; top: 4px; height: 32px; width: 36px; border: 0; background: transparent; color: var(--text-2); cursor: pointer; border-radius: 4px; }
+.secret-toggle:hover, .secret-toggle:focus-visible { color: var(--primary); outline: 1px solid var(--primary); }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+.subtabs { display: flex; gap: 4px; margin-bottom: 14px; border-bottom: 1px solid var(--border); }
+.subtab { border: none; background: none; color: var(--text-2); padding: 7px 14px; cursor: pointer; font-size: 14px; border-bottom: 2px solid transparent; }
+.subtab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+.subtab-body.hidden { display: none; }
+label { display: block; margin: 8px 0; color: var(--text-2); font-size: 13px; }
+label:has(> input[type="checkbox"]) { display: flex; align-items: center; gap: 7px; }
+.ipt { width: 100%; padding: 7px 10px; margin-top: 4px; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font-size: 13px; outline: none; }
+.ipt:focus { border-color: var(--primary); }
+.btn { padding: 7px 16px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); border-radius: 6px; cursor: pointer; font-size: 13px; }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn.primary:hover { background: var(--primary-strong); }
+.btn.small { padding: 4px 10px; font-size: 12px; }
+.btn.danger { color: var(--danger); border-color: var(--danger); }
+.ov-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
+.ov-note { color: var(--muted); font-size: 13px; margin: 6px 0; }
+.ov-tip.danger { color: var(--danger); }
+.hidden { display: none !important; }
+/* hidden 属性必须永远生效：label/div 等自带 display 的规则会盖掉浏览器默认的 [hidden]{display:none}，
+   表现是「本该隐藏的行一直显示」或「错误遮罩一直盖在 iframe 上」。 */
+[hidden] { display: none !important; }
+
+/* ---------- 插件卡片（两列网格；窄屏退单列） ---------- */
+.pl-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 820px) { .pl-grid { grid-template-columns: 1fr; } }
+.plugin-card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.pl-head { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.pl-icon { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; flex: 0 0 auto; border-radius: 6px; background: var(--primary-soft); color: var(--primary); }
+.pl-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-title-tag { font-size: 11px; padding: 1px 8px; border-radius: 10px; background: var(--panel3); color: var(--text-2); flex: 0 0 auto; }
+.pl-title-tag.channel { color: #7ec8ff; }
+.pl-title-tag.hook { color: #faad14; }
+.pl-title-tag.main { color: #b9c0cd; }
+.pl-state { margin-left: auto; flex: 0 0 auto; font-size: 12px; padding: 1px 9px; border-radius: 10px; border: 1px solid var(--border); color: var(--muted); }
+.pl-state.ok { color: var(--ok); border-color: var(--ok); }
+.pl-state.stale { color: var(--warn); border-color: var(--warn); }
+.pl-desc { color: var(--text-2); font-size: 13px; margin: 0; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.pl-facts { display: flex; flex-wrap: wrap; gap: 4px 6px; font-size: 12px; color: var(--muted); min-width: 0; }
+.pl-fact { background: var(--panel3); border-radius: 4px; padding: 1px 7px; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-fact code { font-family: Consolas, monospace; color: var(--text-2); }
+.pl-fact.badge { color: var(--ok); }
+.pl-fact.badge.warn { color: var(--warn); }
+.pl-fact.badge.bad { color: var(--danger); }
+.pl-fact a { color: var(--text-2); text-decoration: none; }
+.pl-fact a:hover { color: var(--primary); }
+.pl-actions { display: flex; gap: 8px; margin-top: auto; flex-wrap: wrap; }
+.pl-empty { color: var(--muted); padding: 24px; text-align: center; }
+.pl-toolbar { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; flex-wrap: wrap; }
+.pl-errors { font-size: 12px; color: var(--warn); }
+.pl-group-title { margin: 14px 0 8px; color: var(--muted); font-size: 13px; font-weight: 600; }
+
+/* ---------- 详情弹层（一个插件一行事实，数据全部来自既有接口，不发新端点） ---------- */
+.detail-kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 10px; font-size: 13px; }
+.detail-kv dt { color: var(--muted); margin: 0; }
+.detail-kv dd { margin: 0; color: var(--text-2); overflow-wrap: anywhere; }
+.detail-kv code { font-family: Consolas, monospace; color: var(--text-2); }
+.detail-kv a { color: var(--primary); text-decoration: none; }
+.detail-sec { margin-top: 12px; }
+.detail-sec h4 { margin: 0 0 6px; font-size: 13px; color: var(--text); }
+.detail-table { border-collapse: collapse; width: 100%; font-size: 12.5px; }
+.detail-table th, .detail-table td { padding: 4px 8px; border-bottom: 1px solid var(--border); text-align: left; }
+.detail-table th { color: var(--muted); font-weight: normal; }
+.cap-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.cap-chips span { background: var(--panel3); border-radius: 4px; padding: 1px 8px; font-size: 12px; color: var(--text-2); font-family: Consolas, monospace; }
+.cap-chips b { color: var(--muted); font-weight: normal; margin-right: 4px; }
+
+/* ---------- 页内弹层（与宿主 overlay 同形；iframe 内 fixed 只盖住本页） ---------- */
+.overlay { position: fixed; inset: 0; background: var(--overlay); display: flex; align-items: center; justify-content: center; z-index: 50; padding: 20px; }
+.overlay.hidden { display: none; }
+.overlay-box { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; box-shadow: var(--shadow); width: 100%; max-width: 660px; max-height: 84vh; display: flex; flex-direction: column; }
+.overlay-box h3 { margin: 0; padding: 14px 18px; border-bottom: 1px solid var(--border); font-size: 15px; flex: 0 0 auto; }
+.overlay-box .ov-scroll { padding: 16px 18px; overflow-y: auto; flex: 1 1 auto; }
+.overlay-box .ov-actions { padding: 12px 18px; border-top: 1px solid var(--border); margin: 0; flex: 0 0 auto; }

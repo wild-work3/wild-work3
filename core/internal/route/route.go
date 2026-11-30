@@ -400,9 +400,13 @@ func (r *Router) try(ctx context.Context, req *chat.GenerateRequest, c cand, h H
 			// upstream-transparent：5xx/传输层/截断与账号健康无关 → 不计错、不冷却、不换号。
 			return nil, err
 		case errkind.PromptTooLong, errkind.ImageInvalid, errkind.BadParams, errkind.ContentBlocked, errkind.Passthrough:
-			// 请求级错误（IPC_CHAT §4.1）：上下文超限/图片非法/参数非法/内容拦截/形态拒绝，
-			// 错误跟着请求体走，与账号健康无关 → 不罚号、不换号（换号必然复现）。
-			// 拦截器 request.prepare 的 fail-closed 拒绝（如 EC 硬预算门）正是走 prompt_too_long。
+			// 请求级错误（IPC_CHAT §4.1）：不罚号、不换号；保留上游诊断，避免仅有下游 4xx 无从排查。
+			// 日志只写分类与截断消息，不记录请求体或凭据。
+			msg := rpc.MessageOf(err)
+			if len(msg) > 500 {
+				msg = msg[:500]
+			}
+			r.logf("请求级上游错误 channel=%s model=%s kind=%s message=%q", ch.ID, c.model, kind, msg)
 			return nil, err
 		case errkind.Client:
 			// 请求内容类 4xx：错误跟着请求体走，**不计错**（否则客户端重试风暴几分钟内

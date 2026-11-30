@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -23,13 +22,17 @@ import (
 	"wild-work3/main/gateway/internal/proxy"
 	"wild-work3/main/gateway/internal/registry"
 	"wild-work3/main/gateway/internal/store"
+	"wild-work3/main/gateway/internal/tools"
 	"wild-work3/main/gateway/internal/tray"
 	"wild-work3/main/gateway/internal/v1"
+	"wild-work3/main/gateway/internal/webproc"
 	"wild-work3/main/protocol/chat"
 	"wild-work3/main/protocol/cli"
+	"wild-work3/main/rules"
+	"wild-work3/main/rules/ruleset"
 )
 
-const gatewayVersion = "1.0.0"
+const gatewayVersion = "0.9.0"
 
 // protocolVersion 当前 IPC 协议版本（版本门比较基准，与 main/protocol 保持一致）。
 const protocolVersion = 1
@@ -67,6 +70,7 @@ func main() {
 	cServe := app.Cmd("serve", "启动网关：拉起 core 子进程 + 对外 HTTP（默认）")
 	listen := cServe.Str("listen", "", "对外监听地址（默认读配置，否则 127.0.0.1:7863）")
 	coreExe := cServe.Str("core", defaultCoreExe(), "core 可执行文件路径")
+	// --trace 由 cli 外壳统一处理（全组件通用调试开关，W3-59），这里不再单独注册。
 	dataDir := cServe.Str("data", defaultDataDir(), "数据目录")
 	pluginsDir := cServe.Str("plugins", defaultPluginsDir(), "插件目录")
 	registryRepo := cServe.Str("registry", "", "插件注册表仓（owner/repo，取 codeload tarball 枚举根目录注册文件；缺省读配置，否则 "+defaultRegistryRepo+"）")
@@ -103,14 +107,18 @@ func main() {
 		if err == cli.ErrHelp {
 			return
 		}
-		fatal("%v", err)
+		// 用法错误（未知命令 / 本命令不认的开关）退 2，与 WEB_CLI_CONTRACT 的 usage_error 对齐（W3-57 D5）；
+		// 外壳已把详细手册打到 stdout，这里只补一行错因到 stderr。
+		l.Errorf("用法错误: %v", err)
+		fmt.Fprintf(os.Stderr, "[gateway] %v\n", err)
+		os.Exit(2)
 	}
 
-	data := *dataDir
+	data := absPath(*dataDir)
 	if data == "" {
-		data = cli.ResolveData("")
+		data = absPath(cli.ResolveData(""))
 	}
-	plugins := *pluginsDir
+	plugins := absPath(*pluginsDir)
 	if plugins == "" {
 		plugins = filepath.Join(data, "plugins")
 	}
@@ -130,10 +138,15 @@ func main() {
 	}
 	l = log
 	l.Infof("启动 gateway v%s command=%s", gatewayVersion, cmd.CmdName())
+	gwDataDir = data // 规则热重载要读 <data>/config.json
 
 	// 先建配置存储，再算监听与 core 地址：W3-37 定案 2 把「core 听哪里」的决定权交给 gateway，
 	// gateway 不再读 core 的配置段（原 readCoreBase/listenOf 已删，顺带消掉「gateway 必须抢先迁移 core 段」的时序 hack）。
 	cfgStore := newGWConfig(data) // 可热更新的 gateway 配置（管理口令/API Key/监听/core_listen）
+	// trace 由启动快照决定；PUT 仅持久化，重启后才会传给 core/plugin。
+	if cfgStore.Get().Trace {
+		cli.SetTrace(true)
+	}
 
 	// 监听地址：命令行 > 配置文件 > 默认
 	listenAddr := *listen
@@ -161,8 +174,8 @@ func main() {
 		runStatus(newCoreIPC(*statusCore, *statusData, *statusPlugins, addr, ""), "http://"+addr)
 		return
 	case "models":
-		_, _ = modelsCore, modelsPlugins // models 只走 core 的 HTTP 管理面，不 spawn
-		runModels("http://" + coreAddrFor(loadGWSection(*modelsData), ""))
+		addr := coreAddrFor(loadGWSection(*modelsData), "")
+		runModels(newCoreIPC(*modelsCore, *modelsData, *modelsPlugins, addr, ""))
 		return
 	}
 
@@ -174,18 +187,24 @@ func main() {
 	defer cancel()
 	go coreIPC.Supervise(ctx)
 
-	// 规则引擎 Pass A（W3-37 定案 3）：默认表内嵌在 core，gateway 向 core 拉「生效规则表」。
-	// 拉不到就 Pass A 跳过（沿用既有 nil 语义：入站归一化仍生效，不阻断对话），不阻塞启动。
-	go rulesLoop(ctx, coreBase)
+	// 规则引擎 Pass A（W3-37 定案 3 已修正）：默认表（developer→system + 出站脱敏 sanitize）
+	// 全是**无 scope 的 Pass A 规则**，而 Pass A 由 gateway 执行——默认表就该由 gateway 内嵌，
+	// 不再向 core 拉取（那只是无谓耦合 + 启动期 HTTP 空转重试）。
+	// 用户覆盖段（config.json 的 rules 段）仍由 core 拥有（它承载 Pass B 的 channel 规则），
+	// gateway 只读自己的本地合并结果；规则热更新走 /gw/rules/reload 时重新读 config.json。
+	initRules(data)
 
 	h := &v1.Handler{IPC: coreIPC, KeyFn: func() string { return cfgStore.Get().APIKey }, CoreBase: coreBase,
-		Version: map[string]string{"gateway": gatewayVersion}}
+		Version: map[string]string{"gateway": gatewayVersion},
+		Trace:   cli.Trace(data, "gateway")} // WW3_TRACE=1 时落请求/响应（W3-59）
 
 	st := store.New(plugins)
 	gws := &gw.Server{Store: st, Version: map[string]string{"gateway": gatewayVersion, "protocol": strconv.Itoa(protocolVersion)},
 		Dist:   distFor(cfgStore.Get(), *registryRepo, *registryRef, *proxies),
 		OnQuit: func() { shutdown(coreIPC) }}
-	gws.CoreVersionFn = func() map[string]string { return map[string]string{"core": coreVersionHTTP(coreBase)} }
+	gws.CoreVersionFn = func() map[string]string { return map[string]string{"core": coreVersionIPC(coreIPC)} }
+	// 商店「已安装/版本」以 core 的发现结果为准（W3-58 安装树无 manifest.json，手工摆盘无本地 meta）
+	gws.CorePluginsFn = func() map[string]gw.CorePlugin { return corePluginsIPC(coreIPC) }
 	// core 更新应用要用：exe 路径、停 core 并等它真退出、替换后重新拉起（W3-38）
 	gws.CoreExe = absPath(*coreExe)
 	gws.GatewayExe = selfExe()
@@ -195,50 +214,63 @@ func main() {
 		if err := coreIPC.Resume(context.Background()); err != nil {
 			l.Errorf("重新拉起 core 失败: %v", err)
 		}
-		notifyRules() // core 重启期间 Pass A 会短暂为 nil
 	}
 	gws.ReloadFn = func() {
-		// 插件目录变更后重扫：杀掉 core 让监督循环立即重拉（Restart 不置 stopped），
-		// 重拉后顺手重拉一次生效规则表（core 重启期间 Pass A 会短暂为 nil）。
+		// 插件目录变更后重扫：杀掉 core 让监督循环立即重拉（Restart 不置 stopped）。
 		coreIPC.Restart()
-		notifyRules()
+		// UI 平台化：插件装卸/升级后，等 core 重扫完再同步插件 Web 启动快照。
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			if err := ui.refreshPluginWeb(); err != nil {
+				l.Infof("同步插件 Web 快照失败（将退避重试）: %v", err)
+			}
+		}()
 	}
 
-	// 监听地址已在 spawn core 之前算好（W3-37：core 端口 = gateway 端口 +1，必须由 gateway 先定）。
+	// UI 平台化：gateway 独管插件 Web serve 进程（按需启动 + 10 分钟空闲回收）。
+	ui = &uiRT{wpm: webproc.New(data, log), coreBase: func() string { return coreBase }}
+	go ui.pluginWebLoop(ctx)
 
 	mux := http.NewServeMux()
 	h.Routes(mux)
 	gws.Routes(mux)
+	// 插件工具总线（agent-facing，W3-61 技能注入）：/tools/* 走 IPC 调 core（不绕 HTTP 回环）。
+	(&tools.Handler{IPC: coreIPC}).Routes(mux)
 	// gateway 安全/生命周期端点（登录、会话、状态、配置、自启）
 	mux.HandleFunc("/gw/session", gwSession(cfgStore))
 	mux.HandleFunc("/gw/login", gwLogin(cfgStore))
 	mux.HandleFunc("/gw/logout", gwLogout())
 	mux.HandleFunc("/gw/state", gwStateHandler(cfgStore, listenAddr))
-	mux.HandleFunc("/gw/config", gwConfigHandler(cfgStore, notifyRules))
-	// 规则重载入口（W3-37 定案 3）：面板改完 rules 段（写盘走 /core/config/rules 反代）后
-	// 通知 gateway 重新向 core 拉一次生效规则表，不必重启 gateway。
+	mux.HandleFunc("/gw/secret", gwSecretHandler(cfgStore))
+	mux.HandleFunc("/gw/config", gwConfigHandler(cfgStore, reloadRulesFromConfigSafe))
+	// 规则重载入口：面板改完 rules 段（写盘走 /core/config/rules 反代）后，gateway 重读本地
+	// config.json 的 rules 段（Pass A 默认表内嵌 gateway，用户覆盖段读磁盘），不必重启。
 	mux.HandleFunc("/gw/rules/reload", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			jsonErr(w, http.StatusMethodNotAllowed, "方法不允许")
 			return
 		}
-		n, err := reloadRules(coreBase)
+		n, err := reloadRulesFromConfig()
 		if err != nil {
 			jsonErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		jsonOut(w, map[string]any{"ok": true, "rules": n})
 	})
+	// UI 平台化：宿主加载插件 iframe 前先 ensure 启动 serve，或查询其状态。
+	mux.HandleFunc("/gw/ui/layout", ui.uiLayoutHandler())
+	mux.HandleFunc("/gw/ui/ensure", ui.uiEnsureHandler())
+	mux.HandleFunc("/gw/ui/status/", ui.uiStatusHandler())
 
 	px := &proxy.Proxy{
 		CoreURL: proxy.ParseURL(coreBase),
-		ExtURL:  func(id string) *url.URL { return nil }, // 插件自定义 UI 暂未启用
+		// /ext/<id>/* → 插件 serve（按需启动；未知/未声明 UI 的插件回 404）。
+		ExtURL: ui.extTarget,
 	}
-	// Web UI 静态资产已改由 core 提供（W3-37 定案 1）：未命中更具体前缀的路径一律透传 core。
-	// 注意：/v1、/gw、/core、/ext、/healthz、/status 在 mux 上是更具体的模式，不会被这里吞掉。
+	// /core/* 与 /ext/* 反代；/ 由 gateway 自己提供宿主框架（UI 平台化，取代旧的「/ → core Web UI」）。
 	mux.Handle("/core/", px.Handler())
 	mux.Handle("/ext/", px.Handler())
-	mux.Handle("/", px.Handler())
+	shellRoutes(mux)
 
 	// 健康探测端点（旧版 `GET /healthz` 无鉴权、`GET /status` 带鉴权）。
 	// gateway 是唯一对外 origin，外部探活不应该需要 admin 口令，所以两者都豁免鉴权。
@@ -320,22 +352,28 @@ func main() {
 // 进程级日志（nil 时静默）。
 var l *cli.Logger
 
+// ui 是插件 Web 运行时（webproc 管理器），serve 模式初始化；CLI 模式为 nil。
+var ui *uiRT
+
+// shutdown 停机清理：停 core 子进程（core 自身回收其调起的渠道 worker）。
+// 插件 Web serve 由 gateway 自己拉起，须在此级联回收（防孤儿进程）。
 func shutdown(ci *ipc.CoreIPC) {
 	ci.Stop()
+	if ui != nil {
+		ui.wpm.Shutdown()
+	}
 }
 
 // runChat 命令行直接对话：走 gateway→core 的 IPC（与 /v1/chat/completions 完全同源）。
 func runChat(coreIPC *ipc.CoreIPC, coreBase, model, prompt string) {
 	if model == "" {
-		// 从 core 管理面取第一个启用渠道的第一个模型
-		for _, ch := range fetchChannels(coreBase) {
-			if !ch.Enabled || ch.Models == 0 {
+		// 从 core IPC 取第一个启用渠道的第一个模型（不再走 HTTP 回环）。
+		for _, ch := range fetchChannelsIPC(coreIPC) {
+			if !ch.Enabled || len(ch.Models) == 0 {
 				continue
 			}
-			if ms := channelModels(coreBase, ch.ChannelID); len(ms) > 0 {
-				model = ms[0]
-				break
-			}
+			model = ch.Models[0]
+			break
 		}
 		if model == "" {
 			fatal("没有可用模型：请先配置渠道，或用 --model 指定")
@@ -381,7 +419,7 @@ func runChat(coreIPC *ipc.CoreIPC, coreBase, model, prompt string) {
 	}
 }
 
-// runStatus 分层探活：core IPC → core 管理面 → gateway 版本。
+// runStatus 分层探活：core IPC ping + gateway 版本。
 func runStatus(coreIPC *ipc.CoreIPC, coreBase string) {
 	out := map[string]any{"gateway": gatewayVersion, "protocol": 1, "core_base": coreBase}
 	if cli, err := coreIPC.Client(context.Background()); err != nil {
@@ -391,77 +429,47 @@ func runStatus(coreIPC *ipc.CoreIPC, coreBase string) {
 	} else {
 		out["ipc"] = compactJSON(res.Result)
 	}
-	c := &http.Client{Timeout: 3 * time.Second}
-	// core 刚随 IPC 启动时 HTTP 监听可能稍滞后，短重试避免假阴性
-	var lastErr error
-	for i := 0; i < 10; i++ {
-		resp, err := c.Get(coreBase + "/api/health")
-		if err != nil {
-			lastErr = err
-			time.Sleep(300 * time.Millisecond)
-			continue
-		}
-		var v any
-		_ = json.NewDecoder(resp.Body).Decode(&v)
-		resp.Body.Close()
-		out["core_health"] = v
-		lastErr = nil
-		break
-	}
-	if lastErr != nil {
-		out["core_health_error"] = lastErr.Error()
-	}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
 	coreIPC.Stop()
 }
 
-// runModels 经 core 管理面列出模型。
-func runModels(coreBase string) {
-	chans := fetchChannels(coreBase)
+// runModels 经 core IPC 列出模型。
+func runModels(coreIPC *ipc.CoreIPC) {
+	chans := fetchChannelsIPC(coreIPC)
 	out := map[string]any{}
 	for _, ch := range chans {
-		if !ch.Enabled || ch.Models == 0 {
+		if !ch.Enabled || len(ch.Models) == 0 {
 			continue
 		}
-		out[ch.ChannelID] = channelModels(coreBase, ch.ChannelID)
+		out[ch.ChannelID] = ch.Models
 	}
 	b, _ := json.MarshalIndent(out, "", "  ")
 	fmt.Println(string(b))
 }
 
-// channelBrief core 管理面裸渠道数组（只取本 CLI 需要的字段）。
+// channelBrief core channels.list 的 IPC 返回条目。
 type channelBrief struct {
-	ChannelID string `json:"channel_id"`
-	Enabled   bool   `json:"enabled"`
-	Models    int    `json:"models"`
+	ChannelID string   `json:"channel_id"`
+	Enabled   bool     `json:"enabled"`
+	Models    []string `json:"models"`
 }
 
-// channelModels 取某渠道的模型名列表（core 管理面 /api/channels/{id}）。
-func channelModels(coreBase, id string) []string {
-	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get(coreBase + "/api/channels/" + url.PathEscape(id))
-	if err != nil {
+// fetchChannelsIPC 经 IPC 取 core 已启用渠道的模型清单。
+func fetchChannelsIPC(coreIPC *ipc.CoreIPC) []channelBrief {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := coreIPC.Invoke(ctx, "channels.list", nil)
+	if err != nil || len(res.Result) == 0 {
 		return nil
 	}
-	defer resp.Body.Close()
-	var detail struct {
-		Models []string `json:"models"`
+	var v struct {
+		Channels []channelBrief `json:"channels"`
 	}
-	_ = json.NewDecoder(resp.Body).Decode(&detail)
-	return detail.Models
-}
-
-func fetchChannels(coreBase string) []channelBrief {
-	c := &http.Client{Timeout: 5 * time.Second}
-	resp, err := c.Get(coreBase + "/api/channels")
-	if err != nil {
+	if json.Unmarshal(res.Result, &v) != nil {
 		return nil
 	}
-	defer resp.Body.Close()
-	var list []channelBrief
-	_ = json.NewDecoder(resp.Body).Decode(&list)
-	return list
+	return v.Channels
 }
 
 func compactJSON(raw json.RawMessage) string {
@@ -476,94 +484,56 @@ func compactJSON(raw json.RawMessage) string {
 	return string(b)
 }
 
-// reloadRules 从 core 拉「生效规则表」（默认表内嵌 core + 用户 config.json rules 段覆盖后的结果），
-// 热替换 Pass A 引擎（W3-37 定案 3：gateway 不内嵌默认表，只消费 core 下发数据）。
+// initRules 启动时加载 Pass A 规则：默认表内嵌 gateway + 用户 config.json rules 段按 ID 覆盖。
 //
-// 失败时保留旧引擎（不阻断请求，也不让已生效的脱敏静默消失）。
-func reloadRules(coreBase string) (int, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, coreBase+"/api/config/rules", nil)
+// Pass A（无 scope 的 sanitize/developer→system 规则）由 gateway 执行，默认表就该 gateway 内嵌——
+// 不再向 core 拉取（W3-37 定案 3 的「默认表内嵌 core」已修正：那带来启动期 HTTP 空转重试与
+// 无谓的 gateway→core 耦合；Pass B 的 channel 规则仍由 core 拥有用户段）。
+// 失败只记日志不阻断启动（入站归一化仍生效），坏规则由 core 落盘时已拦截。
+func initRules(dataDir string) {
+	if n, err := loadRulesFromConfig(dataDir); err != nil {
+		l.Errorf("Pass A 规则加载失败（入站脱敏已停用，请检查 config.json 的 rules 段）: %v", err)
+	} else {
+		l.Infof("Pass A 规则就绪：%d 条（默认表内嵌 gateway + 用户覆盖）", n)
+	}
+}
+
+// reloadRulesFromConfig 重读 config.json 的 rules 段并热替换 Pass A 引擎（/gw/rules/reload、/gw/config 保存后）。
+func reloadRulesFromConfig() (int, error) {
+	// data 目录是全局的（main 里已算好），这里用包级变量避免在每个 handler 里传。
+	return loadRulesFromConfig(gwDataDir)
+}
+
+// reloadRulesFromConfigSafe 忽略返回值的包装（onSaved 回调签名要求 func()）。
+func reloadRulesFromConfigSafe() {
+	if _, err := reloadRulesFromConfig(); err != nil {
+		l.Errorf("Pass A 规则重载失败: %v", err)
+	}
+}
+
+// gwDataDir 是 serve 模式下解析后的数据目录（initRules 前赋值，供热重载用）。
+var gwDataDir string
+
+// loadRulesFromConfig 读 <data>/config.json 的 rules 段，与 gateway 内嵌默认表合并后编译引擎。
+func loadRulesFromConfig(dataDir string) (int, error) {
+	f := appconfig.OpenData(dataDir)
+	over, err := f.RuleOverrides()
 	if err != nil {
 		return 0, err
 	}
-	resp, err := rulesHTTP.Do(req)
+	merged, err := rules.Merge(ruleset.Defaults, over)
 	if err != nil {
 		return 0, err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return 0, fmt.Errorf("core 回 %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	eng, err := rules.New(merged)
 	if err != nil {
 		return 0, err
 	}
-	n, err := v1.SetRulesFromEffective(body)
-	if err != nil {
-		return 0, err
-	}
+	v1.SetRules(eng)
 	if l != nil {
-		l.Infof("Pass A 规则已从 core 重载：%d 条", n)
+		l.Infof("Pass A 规则已重载：%d 条", len(merged))
 	}
-	return n, nil
-}
-
-// rulesHTTP 拉规则表用的客户端（core 冷启动/重启时会给反馈，靠 rulesLoop 退避重试而不是单次长超时）。
-var rulesHTTP = &http.Client{Timeout: 8 * time.Second}
-
-// rulesPoll 通知规则循环立即重拉（core 重启后面板保存后）；容量 1，满了说明已排隊。
-var rulesPoll = make(chan struct{}, 1)
-
-// notifyRules 非阻塞投递重拉信号。
-func notifyRules() {
-	select {
-	case rulesPoll <- struct{}{}:
-	default:
-	}
-}
-
-// rulesLoop 后台维住 Pass A 规则表：启动后重试到首次成功，之后 TTL 兑底 + 事件驱动重拉。
-//
-// TTL 的意义：面板只改 rules 不叫 reload 时（或 gateway 比 core 先起、core 后来才升级），
-// 靠定时重拉保证最终一致；拉不到就 Pass A 保持 nil（入站归一化仍生效）。
-func rulesLoop(ctx context.Context, coreBase string) {
-	const ttl = 5 * time.Minute
-	wait := 300 * time.Millisecond
-	ready := false
-	for {
-		n, err := reloadRules(coreBase)
-		if err == nil {
-			if !ready {
-				ready = true
-				l.Infof("Pass A 规则就绪：%d 条（默认表由 core 下发，TTL %v）", n, ttl)
-			} else {
-				l.Infof("Pass A 规则已刷新：%d 条", n)
-			}
-			wait = 300 * time.Millisecond
-		} else {
-			if ready {
-				l.Errorf("重拉 Pass A 规则失败（保留旧引擎，%v 后重试）: %v", wait, err)
-			} else {
-				l.Debugf("core 规则表未就绪（%v 后重试）: %v", wait, err)
-			}
-			ready = false
-			if wait *= 2; wait > 5*time.Second {
-				wait = 5 * time.Second
-			}
-		}
-		sel := time.After(ttl)
-		if !ready {
-			sel = time.After(wait)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-sel:
-		case <-rulesPoll:
-			ready = false // 事件驱动：允许下一轮重新计成功日志
-		}
-	}
+	return len(merged), nil
 }
 
 // hostCheck 防 DNS rebinding（W3-16）：只接受本机 Host。
@@ -593,6 +563,7 @@ type gatewayConfig struct {
 	APIKey     string `json:"api_key"`
 	AdminPass  string `json:"admin_password"`
 	CoreListen string `json:"core_listen,omitempty"` // core 管理面监听（缺省 = 对外端口 +1）
+	Trace      bool   `json:"trace"`                 // 调试落盘；修改后重启 gateway 才生效
 
 	// 分发与更新（W3-48 v2）：注册表仓 / 分支 / 代理 / 缓存时长。
 	// 一律「CLI > env > 本段 > 内置默认」，且 CLI/env 不落盘。
@@ -643,7 +614,9 @@ func coreAddrFor(c gatewayConfig, gwListen string) string {
 // gwListen 只是让 core 在浏览器直连它自己的端口时能提示「请访问 gateway 端口」；
 // core 拿不到它也能正常工作（退化为不做提示）。
 func newCoreIPC(exe, data, plugins, coreAddr, gwListen string) *ipc.CoreIPC {
-	args := []string{"serve", "--data", filepath.Join(data, "core"), "--plugins", plugins, "--listen", coreAddr}
+	// W3-58：core 与所有插件共用同一个数据根（= gateway 的 data 目录）——
+	// 凭据/统计/日志集中在这里，插件拿到的 `--data` 也就是它。
+	args := []string{"serve", "--data", data, "--plugins", plugins, "--listen", coreAddr}
 	if gwListen != "" {
 		args = append(args, "--gw-listen", gwListen)
 	}
@@ -731,20 +704,38 @@ func selfExe() string {
 	return absPath(os.Args[0])
 }
 
-func coreVersionHTTP(base string) string {
-	c := &http.Client{Timeout: 2 * time.Second}
-	resp, err := c.Get(base + "/api/health")
-	if err != nil {
+// coreVersionIPC 经 IPC 取 core 版本（W3-62 定案 2：gateway↔core 内部对表走 IPC，不走 HTTP）。
+func coreVersionIPC(ci *ipc.CoreIPC) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := ci.Invoke(ctx, "version.get", nil)
+	if err != nil || len(res.Result) == 0 {
 		return ""
 	}
-	defer resp.Body.Close()
 	var v struct {
-		Version map[string]string `json:"version"`
+		Version string `json:"version"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&v) != nil {
+	if json.Unmarshal(res.Result, &v) != nil {
 		return ""
 	}
-	return v.Version["core"]
+	return v.Version
+}
+
+// corePluginsIPC 经 IPC 取 core 已发现插件（plugin_id → {version, slots}）；core 未就绪返回 nil。
+func corePluginsIPC(ci *ipc.CoreIPC) map[string]gw.CorePlugin {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := ci.Invoke(ctx, "plugins.list", nil)
+	if err != nil || len(res.Result) == 0 {
+		return nil
+	}
+	var v struct {
+		Plugins map[string]gw.CorePlugin `json:"plugins"`
+	}
+	if json.Unmarshal(res.Result, &v) != nil {
+		return nil
+	}
+	return v.Plugins
 }
 
 func defaultDataDir() string {

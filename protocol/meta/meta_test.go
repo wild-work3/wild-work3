@@ -89,7 +89,7 @@ func TestModelInfoEffortsMarshal(t *testing.T) {
 // UI 声明的合法性（entry 相对路径）与 Manifest 序列化（无 UI 时字段消失）。
 func TestManifestUI(t *testing.T) {
 	// 无 UI：字段不出现（omitempty）
-	raw, err := json.Marshal(Manifest{ID: "x", Kind: "channel"})
+	raw, err := json.Marshal(Manifest{ID: "x"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,7 +102,7 @@ func TestManifestUI(t *testing.T) {
 	}
 
 	// 有 UI：能往返
-	man := Manifest{ID: "myplugin", Kind: "hook", UI: &UI{
+	man := Manifest{ID: "myplugin", UI: &UI{
 		Main:     []Slot{{ID: "home", Title: "我的插件", Entry: "ui/index.html"}},
 		Settings: []Slot{{ID: "opts", Title: "设置", Entry: "settings.html"}},
 	}}
@@ -132,4 +132,39 @@ func TestValidEntry(t *testing.T) {
 			t.Fatalf("ValidEntry(%q) 应非法", e)
 		}
 	}
+}
+
+// Slots 按能力声明推导：无 kind 分类，一个插件可同时注册多个插槽。
+func TestSlots(t *testing.T) {
+	eq := func(got []string, want ...string) {
+		if len(got) != len(want) {
+			t.Fatalf("slots=%v 期望 %v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("slots=%v 期望 %v", got, want)
+			}
+		}
+	}
+	// 模型服务（对话）
+	eq(Manifest{Capabilities: Capabilities{Conversation: []string{"chat.generate"}}}.Slots(), "model")
+	// 模型服务（生图/决策，非流式）
+	eq(Manifest{Capabilities: Capabilities{Control: []string{"images.generate", "systemone.decide"}}}.Slots(), "model")
+	// 拦截器
+	eq(Manifest{Capabilities: Capabilities{Conversation: []string{"hook.stream", "request.prepare"}}}.Slots(), "hook")
+	// 仪表盘与配置界面是两个独立插槽
+	m := Manifest{UI: &UI{Main: []Slot{{ID: "a", Title: "A", Entry: "a.html"}}, Settings: []Slot{{ID: "b", Title: "B", Entry: "b.html"}}}}
+	eq(m.Slots(), "dashboard", "settings")
+	// 只有仪表盘、没有配置界面
+	m2 := Manifest{UI: &UI{Main: []Slot{{ID: "a", Title: "A", Entry: "a.html"}}}}
+	eq(m2.Slots(), "dashboard")
+	// 三合一：agent-hook 形态（hook + 仪表盘 + 工具）
+	m3 := Manifest{
+		Capabilities: Capabilities{Conversation: []string{"hook.stream"}, Control: []string{"guard.check"}},
+		UI:           &UI{Main: []Slot{{ID: "a", Title: "A", Entry: "a.html"}}},
+		Tools:        []Tool{{ID: "check-text", Description: "d", Method: "guard.check"}},
+	}
+	eq(m3.Slots(), "hook", "dashboard", "tool")
+	// 空 manifest：无任何插槽
+	eq(Manifest{}.Slots())
 }

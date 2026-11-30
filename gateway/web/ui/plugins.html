@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>插件管理</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- 主题必须在样式表之前定 data-mode/data-accent，否则首屏闪一下错误配色 -->
+<script src="/shell/theme.js"></script>
+<link rel="stylesheet" href="/shell/page.css">
+</head>
+<body>
+<div class="page">
+  <h1>插件管理</h1>
+  <div class="subtabs">
+    <button class="subtab active" data-sub="store">插件商店</button>
+    <button class="subtab" data-sub="installed">已安装插件</button>
+    <button class="subtab" data-sub="updates">核心升级</button>
+  </div>
+  <div id="subStore" class="subtab-body"></div>
+  <div id="subInstalled" class="subtab-body hidden"></div>
+  <div id="subUpdates" class="subtab-body hidden"></div>
+</div>
+
+<!-- 插件详情：数据全部来自 /gw/plugins/store 与 /gw/plugins 既有字段，不发新端点 -->
+<div class="overlay hidden" id="detailOverlay">
+  <div class="overlay-box">
+    <h3 id="detailTitle">插件详情</h3>
+    <div class="ov-scroll" id="detailBody"></div>
+    <div class="ov-actions"><button class="btn" id="detailClose">关闭</button></div>
+  </div>
+</div>
+<script src="/shell/plugins.js"></script>
+</body>
+</html>

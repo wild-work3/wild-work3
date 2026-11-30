@@ -34,6 +34,9 @@ type Server struct {
 	Version map[string]string
 	// CoreVersionFn 拉取 core 版本（可为 nil）
 	CoreVersionFn func() map[string]string
+	// CorePluginsFn 拉取 core 已发现插件（plugin_id → {version, slots}，可为 nil）。
+	// W3-58 安装树无 manifest.json、本地 meta 在手工摆盘时缺失，商店「已安装/版本/插槽」以此为准。
+	CorePluginsFn func() map[string]CorePlugin
 	// ReloadFn 安装/卸载/切换后通知 core 重扫插件
 	ReloadFn func()
 	OnQuit   func()
@@ -52,6 +55,12 @@ type Server struct {
 
 	mu      sync.Mutex
 	update2 *updateJob // main.zip 更新任务状态（idle/downloading/ready/failed/applied/rolled_back）
+}
+
+// CorePlugin 是 core 经 IPC 上报的已发现插件快照（version + slots）。
+type CorePlugin struct {
+	Version string   `json:"version"`
+	Slots   []string `json:"slots,omitempty"`
 }
 
 // Routes 注册 /gw/* 路由。
@@ -103,16 +112,33 @@ func (s *Server) version(w http.ResponseWriter, r *http.Request) {
 }
 
 // plugins：GET 已安装列表（裸数组）。latest 只读缓存（Peek 不发网络）。
+//
+// W3-58：单版本安装树里没有 manifest.json，本地 meta 只在「经商店安装」时才写。
+// 手工摆盘的目录（build.sh 布局、e2e 装置）拿不到版本号 → 用 core 的发现结果兜底，
+// 否则面板会把已装插件显示成「版本不明」（/gw/plugins/store 早就这么做了，这里补齐）。
 func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 	list, err := s.Store.List()
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// core 自报的 plugin_id → {version, slots}（拿不到就跳过，不阻断列表）
+	coreVer := map[string]CorePlugin{}
+	if s.CorePluginsFn != nil {
+		coreVer = s.CorePluginsFn()
+	}
 	snap, _ := s.cache.Peek(s.Dist.Registry)
 	out := make([]map[string]any, 0, len(list))
 	for _, p := range list {
 		v := installedView(p)
+		if cp, ok := coreVer[p.ID]; ok {
+			if v["version"] == "" {
+				v["version"], v["latest"], v["versions"] = cp.Version, cp.Version, []string{cp.Version}
+			}
+			if len(cp.Slots) > 0 {
+				v["slots"] = cp.Slots
+			}
+		}
 		if snap != nil {
 			if c, ok := snap.PluginByID(p.ID); ok {
 				if lat, ok2 := c.Pick(""); ok2 {
@@ -126,14 +152,16 @@ func (s *Server) plugins(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, out)
 }
 
-// installedView 已安装插件视图（前端字段：plugin_id/name/version/kind/latest）。
+// installedView 已安装插件视图（前端字段：plugin_id/name/version/slots/latest）。
 func installedView(p store.Installed) map[string]any {
+	// W3-58：单版本安装，`versions`/`previous` 不再有意义（字段位保留以免前端报错，
+	// 值固定为单元素/空串）；`latest` 由注册表快照覆盖。
 	return map[string]any{
-		"plugin_id": p.ID, "name": orDefault(p.Name, p.ID), "version": p.Current,
-		"kind": orDefault(p.Kind, "channel"), "description": p.Description,
+		"plugin_id": p.ID, "name": orDefault(p.Name, p.ID), "version": p.Version,
+		"slots": p.Slots, "description": p.Description,
 		"capabilities": p.Capabilities, "icon": p.Icon, "color": p.Color,
-		"installed": true, "latest": p.Current, "source": "official", "author": "wild-work3",
-		"versions": p.Versions, "previous": p.Previous, "installed_at": p.InstalledAt,
+		"installed": true, "latest": p.Version, "source": "official", "author": "wild-work3",
+		"versions": []string{p.Version}, "previous": "", "installed_at": p.InstalledAt,
 	}
 }
 
@@ -185,16 +213,9 @@ func (s *Server) pluginOne(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErr(w, http.StatusNotFound, "插件未安装: "+id)
 	case "activate":
-		var body struct {
-			Version string `json:"version"`
-		}
-		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
-		if err := s.Store.Activate(id, body.Version); err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		s.reload()
-		writeJSON(w, map[string]any{"ok": true, "message": "已切换到 " + body.Version})
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&struct{}{})
+		// W3-58：单版本安装，不再提供多版本激活。保留路径只为前端旧调用能拿到明确答复。
+		writeErr(w, http.StatusBadRequest, "不支持多版本激活（W3-58：插件目录为单版本，升级由安装接口直接替换）")
 	case "rollback":
 		s.doRollback(w, id)
 	case "uninstall":
@@ -216,18 +237,15 @@ func (s *Server) pluginOne(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) doRollback(w http.ResponseWriter, id string) {
-	v, err := s.Store.Rollback(id)
-	if err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
-		return
-	}
-	s.reload()
-	writeJSON(w, map[string]any{"ok": true, "version": v, "message": "已回滚到 " + v})
+	// W3-58：单版本目录不提供回滚——升级前的版本已由安装流程备份为 `<id>-<旧版本>.bak.zip`，
+	// 需要回退时用户手工解包或重装旧版本。
+	_ = id
+	writeErr(w, http.StatusBadRequest, "不支持回滚（W3-58：升级前版本已备份为 plugins/<id>-<版本>.bak.zip，可手工还原或重装旧版）")
 }
 
 // doUninstall 仅卸载安装树，不触碰 core 配置及插件凭据/统计；重装后渠道和账号可恢复。
 func (s *Server) doUninstall(w http.ResponseWriter, id string) {
-	if err := s.Store.Uninstall(id, false); err != nil {
+	if err := s.Store.Uninstall(id); err != nil {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -257,11 +275,22 @@ func (s *Server) storeList(w http.ResponseWriter, r *http.Request) {
 	for _, i := range installed {
 		byID[i.ID] = i
 	}
+	// 以 core 的发现结果为准补版本号：手工摆盘的插件目录没有本地 meta（entryMeta），
+	// 版本空会让商店把已装插件显示成「未安装」。
+	if s.CorePluginsFn != nil {
+		for pid, cp := range s.CorePluginsFn() {
+			if i, ok := byID[pid]; ok && i.Version == "" {
+				i.Version = cp.Version
+				i.Slots = cp.Slots
+				byID[pid] = i
+			}
+		}
+	}
 	out := make([]map[string]any, 0, len(snap.Plugins))
 	for _, c := range snap.Plugins {
 		cur := ""
 		if i, ok := byID[c.ID]; ok {
-			cur = i.Current
+			cur = i.Version
 		}
 		out = append(out, storeView(c, cur, snap, err))
 	}
@@ -303,7 +332,7 @@ func storeView(c registry.PluginEntry, cur string, snap *registry.Snapshot, fetc
 		}
 	}
 	v := map[string]any{
-		"plugin_id": c.ID, "name": orDefault(c.Name, c.ID), "description": c.Description, "kind": c.Type,
+		"plugin_id": c.ID, "name": orDefault(c.Name, c.ID), "description": c.Description, "type": c.Type,
 		"repo": c.Repo, "source": "official", "icon": c.Icon, "color": c.Color,
 		"capabilities": c.Capabilities, "author": orDefault(c.Author, "wild-work3"),
 		"installed": cur != "", "version": cur, "latest": latest, "versions": vers,

@@ -1,6 +1,14 @@
-// Package store 实现插件分发与升级管理（W3-08 / W3-13 边界 A）：
-// 目录清单 + 版本清单、下载校验、按版本隔离安装、current 原子切换、回滚、卸载。
+// Package store 实现插件分发与升级管理（W3-58 单版本布局）：
+// 下载校验 → 备份旧目录为 zip → 清空 → 释放新包 → 入口自报对表。
 // 只负责「分发」，不负责运行时监督（后者在 core 的 runtime 包）。
+//
+// 与 W3-08/W3-38 旧实现的根本差异：
+//   - **单版本**：`plugins/<id>/` 一个目录，不按版本分层，没有 `current`/`previous`；
+//     升级就是「备份旧目录 → 清空 → 铺新内容」，不提供多版本激活/回滚。
+//   - **不落 manifest.json**：发布包内不再带清单；装好后跑一次入口的 `manifest` 与注册条目对表
+//     （`verifyEntry`），失败即回退到刚打的备份。
+//   - **无 kind 分类**（插槽制）：目录名就是插件 ID，身份由 manifest 自报；
+//     一个插件可以同时是拦截器/模型服务/工具，不再有「装到哪个分类目录」的问题。
 package store
 
 import (
@@ -13,6 +21,7 @@ import (
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -21,8 +30,7 @@ import (
 	"wild-work3/main/gateway/internal/registry"
 )
 
-// 清单类型统一用 registry.PluginEntry / registry.VersionEntry（W3-48 v2）：
-// 旧的 store.CatalogEntry/VersionEntry 已删，避免出现两份形状不同的清单模型。
+// 清单类型统一用 registry.PluginEntry / registry.VersionEntry（W3-48 v2）。
 
 // Deps 一次安装所需的分发参数。
 type Deps struct {
@@ -32,21 +40,18 @@ type Deps struct {
 	GatewayVer  string            // 当前 gateway 版本（版本门用）
 	Opt         registry.Options  // 竞速判据
 	OnProgress  registry.Progress // 可为 nil
-	// Locator 发布包定位器（注册文件只给 repo + version，包地址由发布页解析，§4.2）
+	// Locator 发布包定位器（注册文件只给 repo + version + file，地址由发布页解析）
 	Locator *registry.Locator
 }
 
 // Installed 已安装插件状态。
+// Slots 由入口自报的 manifest 推导（model/hook/ui/tool），取代旧 channel/hook 分类。
 type Installed struct {
-	ID          string   `json:"id"`
-	Current     string   `json:"current"`
-	Versions    []string `json:"versions"`
-	Previous    string   `json:"previous,omitempty"`
-	InstalledAt string   `json:"installed_at,omitempty"`
-
-	// 以下字段从 current 版本的 manifest.json 读出（不持久化，读取时补齐）
+	ID           string   `json:"id"`
+	Slots        []string `json:"slots,omitempty"`
+	Version      string   `json:"version,omitempty"` // 入口自报的版本（安装时写入 meta 文件）
+	InstalledAt  string   `json:"installed_at,omitempty"`
 	Name         string   `json:"name,omitempty"`
-	Kind         string   `json:"kind,omitempty"`
 	Description  string   `json:"description,omitempty"`
 	Capabilities []string `json:"capabilities,omitempty"`
 	Icon         string   `json:"icon,omitempty"`
@@ -61,7 +66,13 @@ type Manager struct {
 // New 创建（root = plugins 目录）。
 func New(root string) *Manager { return &Manager{root: root} }
 
-// List 列出已安装插件。
+// entryMeta 是安装时记录的展示元数据（仅展示用途，不参与运行时决策）。
+//
+// W3-58：安装树里不再有 manifest.json（运行时元数据由 core 启动 spawn 取得）；
+// 为了面板能列出已装插件而保留一个**极小的**元数据文件，内容只来自 registry 条目。
+const entryMetaFile = ".meta.json"
+
+// List 列出已安装插件（单版本目录，目录名即身份）。
 func (m *Manager) List() ([]Installed, error) {
 	ents, err := os.ReadDir(m.root)
 	if err != nil {
@@ -75,61 +86,38 @@ func (m *Manager) List() ([]Installed, error) {
 		if !e.IsDir() {
 			continue
 		}
-		inst := Installed{ID: e.Name()}
-		idDir := filepath.Join(m.root, e.Name())
-		if b, err := os.ReadFile(filepath.Join(idDir, "current")); err == nil {
-			inst.Current = strings.TrimSpace(string(b))
-		}
-		// 没有 current 的目录不是已装插件（卸载残留的旧布局空壳/半途失败的临时目录）。
-		if inst.Current == "" {
+		name := e.Name()
+		// 安装半成品（.tmp-*）与备份包（.bak.zip）不算已装插件；备份包是文件而非目录，天然不进这里。
+		if strings.HasPrefix(name, ".") || strings.Contains(name, "@") || strings.HasSuffix(strings.ToLower(name), ".bak.zip") {
 			continue
 		}
-		if b, err := os.ReadFile(filepath.Join(idDir, "previous")); err == nil {
-			inst.Previous = strings.TrimSpace(string(b))
-		}
-		if vers, err := os.ReadDir(idDir); err == nil {
-			for _, v := range vers {
-				if v.IsDir() {
-					inst.Versions = append(inst.Versions, v.Name())
-				}
-			}
-			sort.Strings(inst.Versions)
-		}
-		if st, err := os.Stat(filepath.Join(idDir, inst.Current)); err == nil {
+		inst := Installed{ID: name}
+		dir := filepath.Join(m.root, e.Name())
+		if st, err := os.Stat(dir); err == nil {
 			inst.InstalledAt = st.ModTime().UTC().Format(time.RFC3339)
 		}
-		// 补 manifest 元数据（面板展示名称/能力/图标）
-		if mb, err := os.ReadFile(filepath.Join(idDir, inst.Current, "manifest.json")); err == nil {
-			var man struct {
-				Name         string `json:"name"`
-				Kind         string `json:"kind"`
-				Description  string `json:"description"`
-				Icon         string `json:"icon"`
-				Color        string `json:"color"`
-				Capabilities struct {
-					Control      []string `json:"control"`
-					Conversation []string `json:"conversation"`
-				} `json:"capabilities"`
-			}
-			if json.Unmarshal(mb, &man) == nil {
-				inst.Name, inst.Kind, inst.Description = man.Name, man.Kind, man.Description
-				inst.Icon, inst.Color = man.Icon, man.Color
-				inst.Capabilities = append(append([]string{}, man.Capabilities.Control...), man.Capabilities.Conversation...)
-			}
+		if b, err := os.ReadFile(filepath.Join(dir, entryMetaFile)); err == nil {
+			_ = json.Unmarshal(b, &inst) // 元数据坏了不影响「已安装」这一事实
+			inst.ID = name
 		}
 		out = append(out, inst)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
-// Install 按注册文件定位并下载 zip 包，安装到 <id>/<version>/，成功后原子切换 current。
+// DirOf 插件安装目录名（插槽制：裸插件 ID，无 @kind 后缀）。
+func DirOf(id string) string { return id }
+
+// Install 下载并安装一个插件（单版本目录）。
 //
-// 三道硬门（缺一个就拒装，不做「装了再说」）：
-//  1. 版本门：registry.CheckGate（protocol{min,max} + gateway{min,max}）；
-//  2. sha256 必填：下载后强制校验包体摘要（注册表仓不验证，客户端验，§9.3）；
-//  3. host allowlist：定位出的下载 URL 主机不在白名单就不参与竞速。
-//
-// 返回命中的源 URL（面板要显示「包从哪拿的」）。
+// 流程（每一步失败都不破坏现状）：
+//  1. 版本门 + host allowlist；
+//  2. 下载到 `plugins/.tmp-<id>/`，强制校验 sha256（注册表仓不验证，客户端验）；
+//  3. 解压到暂存目录，解析入口（entry.json 或唯一可执行文件）；
+//  4. 停用旧目录：整体打包成 `<id>-<旧版本>.bak.zip`，然后清空（保留备份包）；
+//  5. 铺新内容，跑入口 `manifest` 与注册条目对表；
+//  6. 对表失败 → 用备份包还原并返回错误。
 func (m *Manager) Install(p registry.PluginEntry, ver registry.VersionEntry, d Deps) (string, error) {
 	if ver.Version == "" {
 		return "", fmt.Errorf("注册文件缺 version")
@@ -155,96 +143,313 @@ func (m *Manager) Install(p registry.PluginEntry, ver registry.VersionEntry, d D
 	}
 	defer os.RemoveAll(tmpDir)
 
-	pkg := filepath.Join(tmpDir, "pkg.zip")
+	pkg := filepath.Join(tmpDir, "pkg")
 	src, err := registry.FetchFile(context.Background(), urls, pkg, ver.SHA256, d.Opt, d.OnProgress)
 	if err != nil {
 		return "", fmt.Errorf("下载失败: %w", err)
 	}
-	extractDir := filepath.Join(tmpDir, "x")
-	if err := unzip(pkg, extractDir); err != nil {
-		return "", fmt.Errorf("解压失败: %w", err)
+	stage := filepath.Join(tmpDir, "x")
+	if strings.HasSuffix(strings.ToLower(ver.File), ".zip") {
+		if err := unzip(pkg, stage); err != nil {
+			return "", fmt.Errorf("解压失败: %w", err)
+		}
+	} else {
+		// 裸二进制：文件名即安装后的入口名（W3-58：不再有包内 manifest.json 提供这一信息）
+		if err := os.MkdirAll(stage, 0o755); err != nil {
+			return "", err
+		}
+		name := filepath.Base(ver.File)
+		if name == "" || name == "." || name == string(filepath.Separator) {
+			return "", fmt.Errorf("注册文件 file 非法: %q", ver.File)
+		}
+		if err := moveFile(pkg, filepath.Join(stage, name)); err != nil {
+			return "", fmt.Errorf("放置二进制失败: %w", err)
+		}
 	}
-	// 校验包内 manifest：id 必须与清单一致；kind 也必须一致（装错类型的包会在运行时才暴露）
-	mb, err := os.ReadFile(filepath.Join(extractDir, "manifest.json"))
+	entry, err := pickEntry(stage)
 	if err != nil {
-		return "", fmt.Errorf("包内缺少 manifest.json")
-	}
-	var man struct {
-		ID      string `json:"id"`
-		Kind    string `json:"kind"`
-		Version string `json:"version"`
-	}
-	if err := json.Unmarshal(mb, &man); err != nil {
-		return "", fmt.Errorf("manifest 解析失败: %w", err)
-	}
-	if man.ID != "" && man.ID != p.ID {
-		return "", fmt.Errorf("manifest id 不匹配: 期望 %s 实际 %s", p.ID, man.ID)
-	}
-	if man.Kind != "" && p.Type != "" && man.Kind != p.Type {
-		return "", fmt.Errorf("manifest kind 不匹配: 清单说 %s 包内是 %s", p.Type, man.Kind)
-	}
-	if man.Version != "" && man.Version != ver.Version {
-		return "", fmt.Errorf("manifest version 与清单不符: 清单 %s 包内 %s", ver.Version, man.Version)
-	}
-	// 包内至少要有一个可执行文件。文件名完全自由（用户 m00642：不能假定后缀一定是 -ext/-hook），
-	// 但一个都没有的包装上去后 core 的 resolveExe 会返回空串，症状是「插件已装却从列表消失」。
-	if !hasExecutable(extractDir) {
-		return "", fmt.Errorf("包内没有可执行文件（文件名不限，但需至少一个 .exe/.bat/.cmd/无后缀二进制）")
-	}
-	dest := filepath.Join(m.root, p.ID, ver.Version)
-	_ = os.RemoveAll(dest)
-	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.Rename(extractDir, dest); err != nil {
-		return "", err
+	if err := m.swap(p.ID, ver.Version, stage, entry, p); err != nil {
+		return src, err
 	}
-	return src, m.switchTo(p.ID, ver.Version, true)
+	return src, nil
 }
 
-// InstallBundle 从已解包的目录装一个官方样板（main.zip 里 `custom-api-ext.exe` + `custom-api-ext.manifest.json`）。
-//
-// 与 Install 的差别：不下载（字节已在本地）、不校验 sha256（由外层 main.zip 的摘要背书）、
-// 但**仍然校验 manifest 的 id/kind/version 自洽**——装错文件是最难查的一类事故。
-// 同版本已存在时直接切 current，不重写目录（幂等，避免每次 apply 都动文件时间）。
-func (m *Manager) InstallBundle(exePath, manifestPath string) error {
-	mb, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return fmt.Errorf("读 %s 失败: %w", filepath.Base(manifestPath), err)
-	}
+// InstallLocal 从本地文件安装一个官方样板（main.zip 内，不下载、不校验 sha256——
+// 由 main.zip 自身的摘要背书），但仍然核对 manifest 与二进制自报身份。
+func (m *Manager) InstallLocal(exePath string, manifest []byte) (Installed, error) {
 	var man struct {
-		ID      string `json:"id"`
-		Kind    string `json:"kind"`
-		Version string `json:"version"`
+		ID           string         `json:"id"`
+		Version      string         `json:"version"`
+		Name         string         `json:"name"`
+		Description  string         `json:"description"`
+		Icon         string         `json:"icon"`
+		Color        string         `json:"color"`
+		Capabilities map[string]any `json:"capabilities"`
 	}
-	if err := json.Unmarshal(mb, &man); err != nil {
-		return fmt.Errorf("manifest 解析失败（%s）: %w", filepath.Base(manifestPath), err)
+	if err := json.Unmarshal(manifest, &man); err != nil {
+		return Installed{}, fmt.Errorf("manifest 解析失败: %w", err)
 	}
 	if man.ID == "" || man.Version == "" {
-		return fmt.Errorf("manifest 缺 id/version（%s）", filepath.Base(manifestPath))
+		return Installed{}, fmt.Errorf("manifest 缺 id/version")
 	}
-	if man.Kind != "channel" && man.Kind != "hook" {
-		return fmt.Errorf("manifest kind 非法: %q（只接受 channel/hook）", man.Kind)
+	tmp, err := os.MkdirTemp(m.root, ".tmp-"+man.ID+"-")
+	if err != nil {
+		return Installed{}, err
 	}
-	dest := filepath.Join(m.root, man.ID, man.Version)
-	if _, err := os.Stat(filepath.Join(dest, "manifest.json")); err != nil {
-		// 目录不存在（或半成品）：整目录重建，避免旧残留混进新版本
-		_ = os.RemoveAll(dest)
-		if err := os.MkdirAll(dest, 0o755); err != nil {
-			return err
-		}
-		if err := copyFile(exePath, filepath.Join(dest, filepath.Base(exePath))); err != nil {
-			return fmt.Errorf("拷贝 %s 失败: %w", filepath.Base(exePath), err)
-		}
-		if err := os.WriteFile(filepath.Join(dest, "manifest.json"), mb, 0o644); err != nil {
-			return err
-		}
+	defer os.RemoveAll(tmp)
+	// 官方样板在 main.zip 里是「exe + 同词干资产」成对放的（`<词干>.manifest.json` 与
+	// 可能存在的 `<词干>.*` 资源），只搬同一词干的文件——main.zip 里同时躺着多个插件。
+	if err := copySiblings(exePath, tmp); err != nil {
+		return Installed{}, fmt.Errorf("拷贝 %s 及其资产失败: %w", filepath.Base(exePath), err)
 	}
-	return m.switchTo(man.ID, man.Version, true)
+	p := registry.PluginEntry{ID: man.ID, Type: registry.TypePlugin, Name: man.Name, Description: man.Description,
+		Icon: man.Icon, Color: man.Color, Capabilities: man.Capabilities}
+	if err := m.swap(man.ID, man.Version, tmp, "", p); err != nil {
+		return Installed{}, err
+	}
+	return Installed{ID: man.ID, Version: man.Version, Name: man.Name}, nil
 }
 
-// copyFile 拷贝文件并保留可执行权限（Windows 上 0755 无实际含义，非 Windows 必须）。
-func copyFile(src, dst string) error {
+// copySiblings 把 exe 本体与**同词干**的伴生文件搬进目标目录（安装目录内路径原样保留）。
+//
+// 「同词干」= 文件名去掉扩展名后与入口相同（`<stem>.plugin.json`、`<stem>.json` 等）。
+// 不能整目录搬：main.zip 里同时放着 core、多个官方样板与它们各自的清单。
+func copySiblings(exePath, dstDir string) error {
+	dir := filepath.Dir(exePath)
+	stem := strings.TrimSuffix(filepath.Base(exePath), filepath.Ext(exePath))
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name != filepath.Base(exePath) && !strings.HasPrefix(name, stem+".") {
+			continue
+		}
+		if err := moveFile(filepath.Join(dir, name), filepath.Join(dstDir, name)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// pickEntry 在暂存目录里定位入口（与 core 的 runtime.EntryOf 同口径，但会在暂存目录内解析相对路径）。
+func pickEntry(dir string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, "entry.json"))
+	if err == nil {
+		var ef struct {
+			Exe  string   `json:"exe"`
+			Args []string `json:"args"`
+		}
+		if err := json.Unmarshal(b, &ef); err != nil {
+			return "", fmt.Errorf("entry.json 解析失败: %w", err)
+		}
+		if strings.TrimSpace(ef.Exe) == "" {
+			return "", fmt.Errorf("entry.json 缺 exe 字段")
+		}
+		if filepath.IsAbs(ef.Exe) {
+			return ef.Exe, nil // 用户自备解释器：绝对路径原样
+		}
+		return filepath.Join(dir, filepath.FromSlash(ef.Exe)), nil
+	}
+	if !os.IsNotExist(err) {
+		return "", fmt.Errorf("读 entry.json 失败: %w", err)
+	}
+	cands, err := exeCandidates(dir)
+	if err != nil {
+		return "", err
+	}
+	switch len(cands) {
+	case 0:
+		return "", fmt.Errorf("包内没有可执行文件，也没有 entry.json")
+	case 1:
+		return filepath.Join(dir, cands[0]), nil
+	default:
+		return "", fmt.Errorf("入口不明确（%d 个可执行文件 %v），多文件插件必须提供 entry.json", len(cands), cands)
+	}
+}
+
+// swap 用暂存内容替换单版本目录，并保留旧版为备份 zip。
+func (m *Manager) swap(id, version, stage, entry string, p registry.PluginEntry) error {
+	dst := filepath.Join(m.root, DirOf(id))
+	var backup string
+	if hasContent(dst) {
+		old := metaVersion(dst)
+		if old == "" {
+			old = "unknown"
+		}
+		backup = filepath.Join(m.root, fmt.Sprintf("%s-%s.bak.zip", id, old))
+		_ = os.Remove(backup) // 同版本重装会覆盖上一份备份
+		if err := zipDir(dst, backup); err != nil {
+			return fmt.Errorf("备份旧版本失败（保留现状）: %w", err)
+		}
+		// 清空除备份（备份在父目录，不在插件目录内）以外的全部内容
+		ents, err := os.ReadDir(dst)
+		if err != nil {
+			return err
+		}
+		for _, e := range ents {
+			if err := os.RemoveAll(filepath.Join(dst, e.Name())); err != nil {
+				return fmt.Errorf("清理旧版本失败（备份已留存 %s）: %w", filepath.Base(backup), err)
+			}
+		}
+	}
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	if err := copyTree(stage, dst); err != nil {
+		return m.restore(dst, backup, fmt.Errorf("铺放新版本失败: %w", err))
+	}
+	if err := verifyEntry(dst, id, version); err != nil {
+		return m.restore(dst, backup, err)
+	}
+	// 安装期元数据：只用于面板展示（运行时元数据由 core spawn 取得）
+	meta := Installed{
+		ID: id, Version: version, Name: p.Name,
+		Description: p.Description, Icon: p.Icon, Color: p.Color,
+		InstalledAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	if p.Capabilities != nil {
+		for k, v := range p.Capabilities {
+			if list, ok := v.([]any); ok {
+				_ = k
+				for _, it := range list {
+					if s, ok := it.(string); ok {
+						meta.Capabilities = append(meta.Capabilities, s)
+					}
+				}
+			}
+		}
+	}
+	if b, err := json.MarshalIndent(meta, "", "  "); err == nil {
+		_ = os.WriteFile(filepath.Join(dst, entryMetaFile), b, 0o644)
+	}
+	return nil
+}
+
+// restore 用备份还原安装目录（备份不存在则只清空，避免留下半套文件）。
+func (m *Manager) restore(dst, backup string, cause error) error {
+	ents, _ := os.ReadDir(dst)
+	for _, e := range ents {
+		_ = os.RemoveAll(filepath.Join(dst, e.Name()))
+	}
+	if backup == "" {
+		return cause
+	}
+	if err := unzip(backup, dst); err != nil {
+		return fmt.Errorf("%v；且用备份 %s 还原失败: %w", cause, filepath.Base(backup), err)
+	}
+	return fmt.Errorf("%v（已用备份 %s 还原）", cause, filepath.Base(backup))
+}
+
+// verifyEntry 跑一次入口的 `manifest`，校验它自报的身份/版本与注册条目一致（W3-58 取代包内清单）。
+func verifyEntry(dir, id, version string) error {
+	entry, err := pickEntry(dir)
+	if err != nil {
+		return err
+	}
+	args := []string{"manifest"}
+	if ef, e := os.ReadFile(filepath.Join(dir, "entry.json")); e == nil {
+		var v struct {
+			Args []string `json:"args"`
+		}
+		if json.Unmarshal(ef, &v) == nil && len(v.Args) > 0 {
+			args = append(append([]string{}, v.Args...), "manifest")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, entry, args...)
+	c.Dir = dir
+	out, err := c.Output()
+	if err != nil {
+		return fmt.Errorf("入口无法运行 manifest: %w", err)
+	}
+	var man struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(out, &man); err != nil {
+		return fmt.Errorf("manifest 输出不是合法 JSON: %w", err)
+	}
+	if man.ID != id {
+		return fmt.Errorf("manifest id 不匹配: 期望 %s 实际 %s", id, man.ID)
+	}
+	if man.Version != "" && man.Version != version {
+		return fmt.Errorf("manifest version 与注册条目不符: 注册 %s 二进制 %s", version, man.Version)
+	}
+	return nil
+}
+
+// metaVersion 读安装目录里记录的版本（仅用于备份命名）。
+func metaVersion(dir string) string {
+	b, err := os.ReadFile(filepath.Join(dir, entryMetaFile))
+	if err != nil {
+		return ""
+	}
+	var v struct {
+		Version string `json:"version"`
+	}
+	_ = json.Unmarshal(b, &v)
+	return v.Version
+}
+
+// Uninstall 卸载插件：**整目录删除即等于「只退软件」**——可变量都在共享 data 目录里（W3-58）。
+func (m *Manager) Uninstall(id string) error {
+	dir := filepath.Join(m.root, DirOf(id))
+	if err := os.RemoveAll(dir); err != nil {
+		return err
+	}
+	return nil
+}
+
+// ---- 内部辅助 ----
+
+// hasContent 判断目录里是否有除备份/元数据之外的实体（空目录不算已安装）。
+func hasContent(dir string) bool {
+	ents, err := os.ReadDir(dir)
+	return err == nil && len(ents) > 0
+}
+
+func exeCandidates(dir string) ([]string, error) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, e := range ents {
+		if e.IsDir() || !isExeName(e.Name()) {
+			continue
+		}
+		out = append(out, e.Name())
+	}
+	return out, nil
+}
+
+func isExeName(name string) bool {
+	low := strings.ToLower(name)
+	switch filepath.Ext(low) {
+	case ".exe", ".bat", ".cmd", ".sh":
+		return true
+	case "":
+		return low != "license" && low != "notice" && !strings.HasSuffix(low, ".md")
+	default:
+		return false
+	}
+}
+
+func moveFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -258,10 +463,71 @@ func copyFile(src, dst string) error {
 		_ = out.Close()
 		return err
 	}
-	return out.Close()
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Remove(src)
 }
 
-// allow 按 host allowlist 过滤候选源（空表视为不限制）。
+func copyTree(src, dst string) error {
+	return filepath.Walk(src, func(p string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		tgt := filepath.Join(dst, rel)
+		if info.IsDir() {
+			return os.MkdirAll(tgt, 0o755)
+		}
+		return moveFile(p, tgt)
+	})
+}
+
+// zipDir 把目录整体打包（升级备份用；只用于「回退到上一版」这一明确目的）。
+func zipDir(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	f, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	zw := zip.NewWriter(f)
+	err = filepath.Walk(src, func(p string, info os.FileInfo, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil || rel == "." {
+			return err
+		}
+		if info.IsDir() {
+			_, err := zw.Create(rel + "/")
+			return err
+		}
+		w, err := zw.Create(rel)
+		if err != nil {
+			return err
+		}
+		in, err := os.Open(p)
+		if err != nil {
+			return err
+		}
+		defer in.Close()
+		_, err = io.Copy(w, in)
+		return err
+	})
+	if err != nil {
+		zw.Close()
+		return err
+	}
+	return zw.Close()
+}
+
 func allow(urls []string, hosts map[string]bool) []string {
 	if len(hosts) == 0 {
 		return urls
@@ -279,116 +545,6 @@ func allow(urls []string, hosts map[string]bool) []string {
 	return out
 }
 
-// switchTo 原子切换 current（rememberPrev 时把旧 current 记为 previous）。
-func (m *Manager) switchTo(id, version string, rememberPrev bool) error {
-	idDir := filepath.Join(m.root, id)
-	if _, err := os.Stat(filepath.Join(idDir, version)); err != nil {
-		return fmt.Errorf("版本不存在: %s", version)
-	}
-	if rememberPrev {
-		if b, err := os.ReadFile(filepath.Join(idDir, "current")); err == nil {
-			old := strings.TrimSpace(string(b))
-			if old != "" && old != version {
-				_ = os.WriteFile(filepath.Join(idDir, "previous"), []byte(old), 0o644)
-			}
-		}
-	}
-	return atomicWrite(filepath.Join(idDir, "current"), []byte(version))
-}
-
-// Activate 切换到指定已安装版本。
-func (m *Manager) Activate(id, version string) error { return m.switchTo(id, version, true) }
-
-// Rollback 回滚到 previous。
-func (m *Manager) Rollback(id string) (string, error) {
-	idDir := filepath.Join(m.root, id)
-	b, err := os.ReadFile(filepath.Join(idDir, "previous"))
-	if err != nil {
-		return "", fmt.Errorf("无可回滚版本")
-	}
-	prev := strings.TrimSpace(string(b))
-	if prev == "" {
-		return "", fmt.Errorf("无可回滚版本")
-	}
-	if err := m.switchTo(id, prev, false); err != nil {
-		return "", err
-	}
-	// 回滚后 previous 指向原 current
-	if cb, err := os.ReadFile(filepath.Join(idDir, "current")); err == nil {
-		_ = cb
-	}
-	return prev, nil
-}
-
-// Uninstall 卸载插件。**卸载不得影响数据文件**（W3-39 第 1 条）。
-//
-// W3-39 之后凭据/日志/统计住在 core 数据根（`<core data>/plugins/<id>/`），本安装树里只有
-// exe + manifest + 版本目录，整目录删掉即等于「只退软件」。但现网与 dist 里仍有旧布局
-// （可变量混在安装根 `<plugins>/<id>/`）的残留，删之前必须跳过 auths/logs/stat 三个契约目录，
-// 否则「卸载→重装」会把用户所有账号打回未登录。
-// 旧布局中的 auths/logs/stat 仍须保留：卸载只删除安装内容，不提供破坏数据的 purge 模式。
-func (m *Manager) Uninstall(id string, purge bool) error {
-	dir := filepath.Join(m.root, id)
-	ents, err := os.ReadDir(dir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil
-		}
-		return err
-	}
-	var firstErr error
-	for _, e := range ents {
-		if e.IsDir() && keepOnUninstall[e.Name()] {
-			continue
-		}
-		if err := os.RemoveAll(filepath.Join(dir, e.Name())); err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	// 内容清完后把目录本身也删掉：否则 List() 仍会把这个空壳列为「已安装」（current 为空），
-	// 面板上刚卸载的插件不消失。旧布局因保留了 auths/logs/stat 而目录非空，Remove 会失败，正好留下。
-	if firstErr == nil {
-		_ = os.Remove(dir)
-	}
-	return firstErr
-}
-
-// keepOnUninstall 是卸载时必须跳过的契约数据目录名（W3-21 §5）。
-// W3-39 后新布局里它们不该出现在安装树，此白名单是旧布局的护栏：宁可留几个空目录，
-// 也不能把凭据跟着二进制一起删了。
-var keepOnUninstall = map[string]bool{"auths": true, "logs": true, "stat": true}
-
-// FetchCatalog 已删（W3-38）：清单拉取归 registry.Load，
-// 本包只管文件系统上的安装/切换/回滚，不再自持一份无签名的清单形状。
-
-// hasExecutable 判断解包目录根（与一层子目录）是否存在可执行文件。
-//
-// 插件包内 exe 叫什么名字完全自由（用户 m00634/m00642）。这里只看「像不像可执行文件」，
-// 不看命名约定：`.exe/.bat/.cmd/.sh` 或 Unix 无后缀二进制。与 core 的 runtime.isExeName 同口径。
-func hasExecutable(dir string) bool {
-	for _, base := range []string{dir, filepath.Join(dir, "bin")} {
-		ents, err := os.ReadDir(base)
-		if err != nil {
-			continue
-		}
-		for _, e := range ents {
-			if e.IsDir() {
-				continue
-			}
-			name := strings.ToLower(e.Name())
-			switch filepath.Ext(name) {
-			case ".exe", ".bat", ".cmd", ".sh":
-				return true
-			case "":
-				if name != "license" && name != "notice" && !strings.HasSuffix(name, ".md") {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
 func sha256File(p string) (string, error) {
 	f, err := os.Open(p)
 	if err != nil {
@@ -402,13 +558,12 @@ func sha256File(p string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-// unzip 解压并防路径穿越 + 防解压炸弹（清单是可信的，但镜像/仓库可能被往包里塞 4GiB 单文件）。
-// Extract 导出的 zip 解压入口（路径穿越与炸弹上限同 unzip 规则）。
-// gw 更新 core 时需要把 zip 包解开取里面的 ww3-core.exe（W3-38）。
+// Extract 解压 zip 到 dest（gw 更新 main.zip 时用）。
+// 路径穿越与炸弹上限同 unzip 规则。
 func Extract(src, dest string) error { return unzip(src, dest) }
 
 const (
-	maxZipEntries = 4096      // 条目数上限（插件包就一个 exe + manifest + 少量资产）
+	maxZipEntries = 4096      // 条目数上限（插件包就一个 exe + 少量资产）
 	maxZipBytes   = 512 << 20 // 解压后总大小上限 512MiB
 	maxZipOneFile = 256 << 20 // 单文件上限
 )

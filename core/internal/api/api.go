@@ -97,6 +97,10 @@ func (s *Server) Handler() http.Handler {
 	// UI 平台化：供 gateway 直接拉取（不经 /core 反代）的插件 Web 启动快照。
 	// 内含 exe/args（绝对路径/解释器参数），只应经本机回环被 gateway 消费，绝不给浏览器。
 	mux.HandleFunc("/api/plugins/web", s.get(s.pluginWebSpecs))
+	// 插件工具总线（W3-61 技能注入）：列表 + 开关；执行走 gateway 的 /tools/*（IPC 转发）。
+	mux.HandleFunc("/api/tools", s.get(s.tools))
+	mux.HandleFunc("/api/tools/config", s.post(s.toolsConfig))
+	mux.HandleFunc("/api/tools/log", s.get(s.toolsLog)) // 工具调用台账（汇总 + 最近 N 条）
 	// core 作为 UI 组件上报自己的标签（主面板 4 个 + 设置 1 个），供 gateway 宿主渲染导航。
 	mux.HandleFunc("/api/ui/slots", s.get(s.coreUISlots))
 	// 登录授权（authflow 契约；前端按范式决定 UI，core 只转发不认渠道）
@@ -195,7 +199,7 @@ func (s *Server) channels(w http.ResponseWriter, r *http.Request) error {
 			return errf("plugin_id 必填")
 		}
 		pl := s.RT.Plugin(body.PluginID)
-		if pl == nil || pl.Met.Kind != "channel" {
+		if pl == nil || !pl.Met.HasChannels() {
 			return errf("渠道插件未安装: %s，请先到插件商店安装", body.PluginID)
 		}
 		id := body.ChannelID
@@ -487,7 +491,7 @@ func (s *Server) channelPretest(w http.ResponseWriter, r *http.Request) error {
 		return err
 	}
 	pl := s.RT.Plugin(body.PluginID)
-	if pl == nil || pl.Met.Kind != "channel" {
+	if pl == nil || !pl.Met.HasChannels() {
 		return errf("渠道插件未安装: %s，请先到插件商店安装", body.PluginID)
 	}
 	cfg := body.Config
@@ -549,7 +553,7 @@ func (s *Server) checkChannelID(id string) error {
 		}
 	}
 	for _, p := range s.RT.Plugins() {
-		if p.Met.Kind != "channel" {
+		if !p.Met.HasChannels() {
 			continue
 		}
 		for _, d := range p.Met.DefaultChannels {
@@ -579,7 +583,7 @@ func (s *Server) checkChannelIDForRename(newID, selfID string) error {
 		}
 	}
 	for _, p := range s.RT.Plugins() {
-		if p.Met.Kind != "channel" {
+		if !p.Met.HasChannels() {
 			continue
 		}
 		for _, d := range p.Met.DefaultChannels {
@@ -1054,7 +1058,7 @@ func (s *Server) configAll(w http.ResponseWriter, r *http.Request) error {
 		var body struct {
 			Listen          *string             `json:"listen"`
 			Proxy           *string             `json:"proxy"`
-			BodyLog         *bool               `json:"body_log"`
+			ProxyEnabled    *bool               `json:"proxy_enabled"`
 			CoolSecondsSoft *int                `json:"cool_seconds_soft"`
 			CoolSecondsHard *int                `json:"cool_seconds_hard"`
 			ModelFallback   map[string][]string `json:"model_fallback"`
@@ -1067,7 +1071,7 @@ func (s *Server) configAll(w http.ResponseWriter, r *http.Request) error {
 				MaxTokensCap *int              `json:"max_tokens_cap"`
 				ModelMap     map[string]string `json:"model_map"`
 			} `json:"compat"`
-			LoopGuard *bool `json:"loop_guard"` // 便利开关：映射到 Hooks 里 loopguard 插件的 Enabled
+			LoopGuard *bool `json:"loop_guard"` // 便利开关：映射到 Hooks 里 agent 拦截器插件的 Enabled
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			return err
@@ -1079,10 +1083,8 @@ func (s *Server) configAll(w http.ResponseWriter, r *http.Request) error {
 			if body.Proxy != nil {
 				c.Proxy = *body.Proxy
 			}
-			if body.BodyLog != nil {
-				c.BodyLog = *body.BodyLog
-				// 进程级开关同步（旧版 app.SetBodyLog 同口径：面板一改立即生效，不需重启）
-				defer stat.SetBodyTrace(*body.BodyLog)
+			if body.ProxyEnabled != nil {
+				c.ProxyEnabled = *body.ProxyEnabled
 			}
 			if body.CoolSecondsSoft != nil && *body.CoolSecondsSoft > 0 {
 				c.CoolSecondsSoft = *body.CoolSecondsSoft
@@ -1135,8 +1137,8 @@ func (s *Server) configAll(w http.ResponseWriter, r *http.Request) error {
 	return errf("方法不支持")
 }
 
-// loopGuardPlugin 是官方拦截器插件的 PluginID（W3-25）。
-const loopGuardPlugin = "loopguard"
+// hookPlugin 是官方拦截器插件的 PluginID（W3-25/W3-69：原 loopguard 已合并进 agent-hook）。
+const hookPlugin = "agent"
 
 // configView 在配置快照上补一个派生的 loop_guard 开关（前端只需要一个 bool，
 // 不必理解 hooks 链）；其余字段与 Config 完全一致。
@@ -1154,7 +1156,7 @@ func (s *Server) configView() map[string]any {
 		delete(m, k)
 	}
 	for _, h := range c.Hooks {
-		if h != nil && h.PluginID == loopGuardPlugin {
+		if h != nil && h.PluginID == hookPlugin {
 			m["loop_guard"] = h.Enabled
 			return m
 		}
@@ -1163,16 +1165,19 @@ func (s *Server) configView() map[string]any {
 	return m
 }
 
-// setLoopGuard 切换 loopguard 拦截器实例的启用位；不存在且要开启时补一条默认实例。
+// setLoopGuard 切换 agent 拦截器实例的启用位；不存在且要开启时补一条默认实例。
+//
+// 注意：对外字段名 `loop_guard` 是**前端契约**（W3-17，app.js 读它），不随插件改名而变；
+// 它在本项目的语义就是「死循环守卫开关」，属于 agent-hook 的一个子能力。
 func setLoopGuard(c *config.Config, on bool) {
 	for _, h := range c.Hooks {
-		if h != nil && h.PluginID == loopGuardPlugin {
+		if h != nil && h.PluginID == hookPlugin {
 			h.Enabled = on
 			return
 		}
 	}
 	if on {
-		c.Hooks = append(c.Hooks, &config.HookConfig{ID: loopGuardPlugin, PluginID: loopGuardPlugin, Enabled: true, Order: 10})
+		c.Hooks = append(c.Hooks, &config.HookConfig{ID: hookPlugin + "-1", PluginID: hookPlugin, Enabled: true, Order: 10})
 	}
 }
 
@@ -1192,7 +1197,6 @@ func (s *Server) pluginWebSpecs(w http.ResponseWriter, r *http.Request) error {
 		}
 		out = append(out, map[string]any{
 			"id":      p.Met.ID,
-			"kind":    orDefault(p.Met.Kind, "channel"),
 			"version": p.Met.Version,
 			"ui":      p.Met.UI,
 			"exe":     p.Exe,
@@ -1217,7 +1221,7 @@ func (s *Server) coreUISlots(w http.ResponseWriter, r *http.Request) error {
 			{ID: "models", Title: "模型列表", Entry: "ui/index.html#models"},
 		},
 		"settings": []meta.Slot{
-			{ID: "core", Title: "业务策略", Entry: "ui/index.html#settings"},
+			{ID: "core", Title: "高级", Entry: "ui/index.html#settings"},
 		},
 	})
 	return nil

@@ -302,10 +302,13 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .plugin-card .pl-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
 .plugin-card .pl-icon { flex: none; display: inline-flex; color: var(--muted); }
 .plugin-card .pl-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.plugin-card .pl-kind { flex: none; font-size: 11px; padding: 2px 8px; border-radius: 10px; }
-.plugin-card .pl-kind.channel { background: var(--ch-custom); color: #fff; }
+.plugin-card .pl-kind { flex: none; font-size: 11px; padding: 2px 8px; border-radius: 10px; margin-left: 3px; }
+.plugin-card .pl-kind.model { background: var(--ch-custom); color: #fff; }
 .plugin-card .pl-kind.hook { background: var(--ch-hook); color: #000; }
 .plugin-card .pl-kind.tool { background: var(--ch-qoder); color: #fff; }
+.plugin-card .pl-kind.dashboard { background: var(--ch-workbuddy, #1677ff); color: #fff; }
+.plugin-card .pl-kind.settings { background: var(--ch-gemini, #8e44ad); color: #fff; }
+.plugin-card .pl-kind.main { background: var(--ch-gemini, #8e44ad); color: #fff; }
 .plugin-card .pl-desc { color: var(--muted); font-size: 13px; flex: 1; }
 .plugin-card .pl-meta { font-size: 11px; color: var(--muted); }
 .plugin-card .pl-actions { display: flex; gap: 6px; margin-top: auto; flex-wrap: wrap; }
@@ -382,3 +385,18 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
    否则会出现两套导航 + 两个配置按钮（W3-61 反馈 #3）。直接打开本页（非 iframe）仍然完整可用。 */
 html.embedded .topbar, html.embedded .main-tabs { display: none !important; }
 html.embedded body { padding-top: 4px; }
+/* 宿主设置窗口已有外框；嵌入时直接铺满 iframe，不再叠第二层窄弹窗。 */
+html.embedded.settings-view .panel > :not(#settingsOverlay) { display: none !important; }
+html.embedded.settings-view .panel { padding: 0; border: 0; background: transparent; box-shadow: none; }
+html.embedded #settingsOverlay { position: static; display: block; background: transparent; }
+html.embedded #settingsOverlay.hidden { display: none; }
+#settingsOverlay .proxy-heading { justify-content: space-between; }
+#settingsOverlay .proxy-heading label { flex-direction: row; align-items: center; gap: 6px; margin: 0; }
+html.embedded #settingsOverlay .ov-body label:has(> input[type="checkbox"]) { flex-direction: row; align-items: center; }
+html.embedded #settingsOverlay .ov-body label > input[type="checkbox"] { align-self: center; }
+html.embedded #settingsOverlay .overlay-box { width: 100%; max-width: none; max-height: none; padding: 12px 20px; border: 0; border-radius: 0; box-shadow: none; overflow: visible; }
+html.embedded #settingsOverlay .overlay-box > h3, html.embedded #settingsOverlay #setCancel, html.embedded #coreGatewaySettings, html.embedded #settingsOverlay .ov-actions { display: none !important; }
+.settings-cards { display: grid; gap: 12px; margin-top: 12px; }
+.settings-card { padding: 16px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel2); min-width: 0; }
+.settings-card .ov-note { margin-top: 0; }
+.settings-card textarea { resize: vertical; }

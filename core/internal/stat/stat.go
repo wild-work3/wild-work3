@@ -90,7 +90,27 @@ type FailRecord struct {
 	FirstTokenMs   int64  `json:"first_token_ms,omitempty"`
 }
 
-// keepDays 流水保留天数（启动时删更早的日目录 / 失败日志）。
+// ToolRecord 一条工具调用台账（W3-66 工具总线的审计流水）。
+//
+// 与 usage 的区别：工具是**插件级**的，不属于任何渠道实例，所以不按渠道分文件；
+// 一天一个文件，插件/工具名放在行内（和 fail 同形）。
+// 入参/出参只记**字节数与摘要**，不落原文——工具参数里可能有用户数据（§9 红线）。
+type ToolRecord struct {
+	TS        string `json:"ts"`
+	RequestID string `json:"request_id,omitempty"` // 一次调用一个随机 ID，便于与 core 日志对照
+	PluginID  string `json:"plugin_id"`
+	ToolID    string `json:"tool_id"`
+	Method    string `json:"method,omitempty"` // 实际派发的控制面方法
+	OK        bool   `json:"ok"`
+	ErrKind   string `json:"err_kind,omitempty"`
+	Message   string `json:"message,omitempty"` // 失败摘要（截断，不含凭据）
+	ParamsLen int    `json:"params_len,omitempty"`
+	ResultLen int    `json:"result_len,omitempty"`
+	TimeMs    int64  `json:"time_ms,omitempty"`
+	Source    string `json:"source,omitempty"` // http | api（谁触发的）
+}
+
+// keepDays 流水保留天数（启动时删更早的日目录 / 失败日志 / 工具台账）。
 const keepDays = 7
 
 // 目录/文件名约定（都是契约的一部分：改名迁移与查询都按这里走）。
@@ -101,6 +121,7 @@ const (
 	fileUsage       = "usage"
 	fileCredit      = "credit"
 	fileFail        = "fail"
+	fileTool        = "tool"  // 工具调用台账（单文件，插件/工具名在行内）
 	unknownChannel  = "@none" // 无法归渠道的记录独占一个文件名，避免与真实渠道 ID 冲突
 	failMessageCap  = 500     // 错误摘要截断长度
 	lineScannerSize = 4 << 20 // 单行上限（宽请求的 usage 行也就几百字节）
@@ -191,6 +212,23 @@ func (l *Book) AppendFail(r FailRecord) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.appendLine(l.failFile(parseDayOrNow(dayOfTS(r.TS))), b)
+}
+
+// AppendTool 记一条工具调用（每天一个文件，插件/工具放在行内）。
+func (l *Book) AppendTool(r ToolRecord) {
+	if r.TS == "" {
+		r.TS = nowTS()
+	}
+	if len(r.Message) > failMessageCap {
+		r.Message = r.Message[:failMessageCap]
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.appendLine(l.toolFile(parseDayOrNow(dayOfTS(r.TS))), b)
 }
 
 // appendLine 追加一行并立即关闭（不传 bufio：单行写没必要）。调用方须持锁。
@@ -294,6 +332,152 @@ func (l *Book) QueryFails(days, limit int) []FailRecord {
 	return out
 }
 
+// QueryTools 读最近 days 天的工具调用台账（**最新在前**，最多 limit 条；limit<=0 不限）。
+//
+// 与 QueryFails 同结构：按日期从新到旧处理文件，文件内部追加序（旧在前）单独反转后追加。
+func (l *Book) QueryTools(days, limit int) []ToolRecord {
+	if days <= 0 {
+		days = 7
+	}
+	cutoff := time.Now().AddDate(0, 0, -days)
+	type dayFile struct{ day, path string }
+	var files []dayFile
+	ents, err := os.ReadDir(l.dir)
+	if err != nil {
+		return nil
+	}
+	for _, e := range ents {
+		if e.IsDir() {
+			continue
+		}
+		if d, ok := parseDayFile(fileTool, e.Name()); ok && d >= cutoff.Format(dayLayout) {
+			files = append(files, dayFile{d, filepath.Join(l.dir, e.Name())})
+		}
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].day > files[j].day })
+	var out []ToolRecord
+	for _, f := range files {
+		var day []ToolRecord
+		readLines(f.path, func(line []byte) {
+			var r ToolRecord
+			if json.Unmarshal(line, &r) != nil {
+				return
+			}
+			if t, ok := parseTS(r.TS); ok && t.Before(cutoff) {
+				return
+			}
+			day = append(day, r)
+		})
+		for j := len(day) - 1; j >= 0; j-- {
+			out = append(out, day[j])
+			if limit > 0 && len(out) >= limit {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// ToolSummary 是工具台账的聚合视图（面板「工具调用」页的头部统计）。
+type ToolSummary struct {
+	Days     int        `json:"days"`
+	Total    int        `json:"total"`
+	OK       int        `json:"ok"`
+	Failed   int        `json:"failed"`
+	AvgMs    int64      `json:"avg_ms"`
+	ByTool   []ToolStat `json:"by_tool"`   // 按调用次数降序
+	ByPlugin []ToolStat `json:"by_plugin"` // 按插件聚合（同一工具可能跨插件不存在，但插件维度便于归因）
+}
+
+// ToolStat 单个工具（或插件）的计数。
+type ToolStat struct {
+	PluginID string `json:"plugin_id"`
+	ToolID   string `json:"tool_id,omitempty"`
+	Total    int    `json:"total"`
+	OK       int    `json:"ok"`
+	Failed   int    `json:"failed"`
+	AvgMs    int64  `json:"avg_ms"`
+	LastTS   string `json:"last_ts,omitempty"`
+}
+
+// SummarizeTools 把台账聚成面板需要的汇总（只算最近 days 天）。
+func (l *Book) SummarizeTools(days int) ToolSummary {
+	if days <= 0 {
+		days = 7
+	}
+	recs := l.QueryTools(days, 0)
+	sum := ToolSummary{Days: days, Total: len(recs)}
+	type acc struct {
+		total, ok, failed int
+		ms                int64
+		last              string
+	}
+	byTool := map[string]*acc{}
+	byPlug := map[string]*acc{}
+	bump := func(m map[string]*acc, k string, r ToolRecord) {
+		a := m[k]
+		if a == nil {
+			a = &acc{}
+			m[k] = a
+		}
+		a.total++
+		if r.OK {
+			a.ok++
+		} else {
+			a.failed++
+		}
+		a.ms += r.TimeMs
+		if r.TS > a.last {
+			a.last = r.TS
+		}
+	}
+	var sumMs int64
+	for _, r := range recs {
+		if r.OK {
+			sum.OK++
+		} else {
+			sum.Failed++
+		}
+		sumMs += r.TimeMs
+		bump(byTool, r.PluginID+"/"+r.ToolID, r)
+		bump(byPlug, r.PluginID, r)
+	}
+	if sum.Total > 0 {
+		sum.AvgMs = sumMs / int64(sum.Total)
+	}
+	for k, a := range byTool {
+		pid, tid, _ := strings.Cut(k, "/")
+		st := ToolStat{PluginID: pid, ToolID: tid, Total: a.total, OK: a.ok, Failed: a.failed, LastTS: a.last}
+		if a.total > 0 {
+			st.AvgMs = a.ms / int64(a.total)
+		}
+		sum.ByTool = append(sum.ByTool, st)
+	}
+	for k, a := range byPlug {
+		st := ToolStat{PluginID: k, Total: a.total, OK: a.ok, Failed: a.failed, LastTS: a.last}
+		if a.total > 0 {
+			st.AvgMs = a.ms / int64(a.total)
+		}
+		sum.ByPlugin = append(sum.ByPlugin, st)
+	}
+	sortToolStats(sum.ByTool)
+	sortToolStats(sum.ByPlugin)
+	return sum
+}
+
+// sortToolStats 调用次数降序，同数按插件/工具名字典序（稳定可渲染）。
+func sortToolStats(s []ToolStat) {
+	sort.Slice(s, func(i, j int) bool {
+		if s[i].Total != s[j].Total {
+			return s[i].Total > s[j].Total
+		}
+		if s[i].PluginID != s[j].PluginID {
+			return s[i].PluginID < s[j].PluginID
+		}
+		return s[i].ToolID < s[j].ToolID
+	})
+}
+
 // scanDay 遍历平铺目录里 [cutoff 当天, 今天] 的指定类型流水文件，对每行回调 (渠道 ID, 行)。
 //
 // 只认严格命名的 `<kind>@<id>@<YYYYMMDD>.jsonl`：同目录还有 body-trace 等调试产物与
@@ -358,16 +542,20 @@ func (l *Book) cleanupDays() {
 	if err != nil {
 		return
 	}
+outer:
 	for _, e := range ents {
 		if e.IsDir() {
 			continue
 		}
 		name := e.Name()
-		if day, ok := parseDayFile(fileFail, name); ok {
-			if day < cutoff {
-				_ = os.Remove(filepath.Join(l.dir, name))
+		// 单文件流水（fail / tool）：一天一个，渠道/插件在行内。
+		for _, kind := range []string{fileFail, fileTool} {
+			if day, ok := parseDayFile(kind, name); ok {
+				if day < cutoff {
+					_ = os.Remove(filepath.Join(l.dir, name))
+				}
+				continue outer
 			}
-			continue
 		}
 		for _, kind := range []string{fileUsage, fileCredit} {
 			if _, day, ok := parseChannelFile(kind, name); ok && day < cutoff {

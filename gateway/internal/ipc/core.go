@@ -267,6 +267,19 @@ func (c *CoreIPC) Resume(ctx context.Context) error {
 	return nil
 }
 
+// Invoke 调 core 的任意 IPC 方法（非流式），返回 result 帧。
+//
+// 用于 gateway→core 的业务调用（systemone.decide / images.generate / 版本 / 插件清单等），
+// 与 ChatStream 一样走 stdio IPC；网关不该绕过 IPC 直接 HTTP 打 core 管理面。
+func (c *CoreIPC) Invoke(ctx context.Context, method string, params any) (jsonl.Msg, error) {
+	cli, err := c.Client(ctx)
+	if err != nil {
+		return jsonl.Msg{}, err
+	}
+	res, _, err := cli.Invoke(ctx, method, params, nil)
+	return res, err
+}
+
 // ChatStream 调用 core 的 chat.generate，逐事件回调。
 //
 // 返回值 fallbackFrom 非空时表示 core 发生了模型降级（原模型名），

@@ -73,9 +73,11 @@ type Config struct {
 	// ErrCooldownSeconds 同账号累计错误达 ErrThreshold 后的短冷却秒数（旧版 err_cooldown="10m"）。
 	ErrCooldownSeconds int `json:"err_cooldown_seconds,omitempty"` // 默认 600
 	// ErrThreshold 触发 ErrCooldownSeconds 的连续错误次数（旧版 err_threshold）。
-	ErrThreshold int    `json:"err_threshold,omitempty"` // 默认 3
+	ErrThreshold int `json:"err_threshold,omitempty"` // 默认 3
+	// Proxy 是保留的备用出口 URL；插件进程自行发起上游请求，core 无法替它切换出口。
+	// ProxyEnabled 仅表示用户允许将来使用备用出口，不会触发流式请求重放。
 	Proxy        string `json:"proxy,omitempty"`
-	BodyLog      bool   `json:"body_log,omitempty"`
+	ProxyEnabled bool   `json:"proxy_enabled"`
 	// DailyGrantAt 每日额度发放时刻（UTC+8 墙钟 "HH:MM"）。非空时硬冷却（402/余额不足）
 	// 截到「下一个发奖窗口 + 缓冲」而不跑满 12h：额度一到账就能用，不让固定 12h 把刚
 	// 补发的额度白锁几小时（旧版 R73，dev/internal/config/config.go HardCooldownFor）。
@@ -85,6 +87,9 @@ type Config struct {
 	DailyGrantBufferSec int `json:"daily_grant_buffer_sec,omitempty"`
 	// Hooks 拦截器链（W3-25）：按 Order 升序执行，请求正向、响应事件反向。
 	Hooks []*HookConfig `json:"hooks,omitempty"`
+	// Tools 插件工具的启用开关（manifest.tools 默认不启用，人审后开；W3-61 技能注入）。
+	// 键 "<plugin_id>/<tool_id>"；true=开、false=显式关、缺键=回落 manifest 的 default_enabled。
+	Tools map[string]bool `json:"tools,omitempty"`
 
 	// 自动签到 / 保活时间（旧版 schedule 段，由 core 内置调度器执行）。
 	CheckinTimes   []string `json:"checkin_times,omitempty"`   // ["09:00","21:00"]
@@ -100,8 +105,8 @@ type Config struct {
 
 // HookConfig 一个拦截器实例（= 一个 hook 类插件的一份配置）。
 type HookConfig struct {
-	ID       string         `json:"id"`        // 实例 ID，如 "loopguard-1"
-	PluginID string         `json:"plugin_id"` // 插件 ID，如 "loopguard"
+	ID       string         `json:"id"`        // 实例 ID，如 "agent-1"
+	PluginID string         `json:"plugin_id"` // 插件 ID，如 "agent"
 	Enabled  bool           `json:"enabled"`
 	Order    int            `json:"order,omitempty"`  // 链上顺序（小→大；相同则按 ID 字典序）
 	Config   map[string]any `json:"config,omitempty"` // 插件专属配置（阈值等）

@@ -15,7 +15,7 @@
 // 帮助（W3-57）：`--help` 必须是一份**人类可读的详细手册**，内容由外壳从已注册的
 // 命令与开关里**自动聚合**出来（跨命令开关表、契约命令清单、示例、约定条目），
 // 这样 22 个组件不必各写一份 README 也不会互相漂移。帮助与 `--version` 走 **stdout**
-// （可重定向/分页），错误与「未知命令」提示走 **stderr**；`call`/`stdio` 的 --help
+// （可重定向/分页），错误与「未知命令」提示走 **stderr**；`call` 的 --help
 // 分支在碰协议之前就已返回，不违背「stdout 只输出协议消息」那条红线。
 package cli
 
@@ -63,9 +63,9 @@ func (a *App) SetVersion(fn func() string) { a.ver = fn }
 
 // SetManifestVersion 用插件自身的 manifest 元数据注册 --version（W3-57）。
 // 壳包保持零业务依赖，故只收基本字段，由各 main 从 channel/hook.Manifest() 拆开传入。
-func (a *App) SetManifestVersion(id, version, kind string, pmin, pmax int) {
+func (a *App) SetManifestVersion(id, version string, pmin, pmax int) {
 	a.SetVersion(func() string {
-		return fmt.Sprintf("%s %s｜kind=%s｜IPC 协议 %d-%d", id, version, kind, pmin, pmax)
+		return fmt.Sprintf("%s %s｜IPC 协议 %d-%d", id, version, pmin, pmax)
 	})
 }
 
@@ -184,11 +184,11 @@ func (a *App) flagRows() []flagRow {
 	return rows
 }
 
-// contractCmds 是 PLUGIN_CLI §2 规定必须实现的四条命令。
-var contractCmds = []string{"call", "stdio", "manifest", "ping"}
+// contractCmds 是 PLUGIN_CLI §2 规定必须实现的命令（W3-65：`stdio` 已删除，4→3）。
+var contractCmds = []string{"call", "manifest", "ping"}
 
-// cmdDocDefault 是外壳内置的契约命令说明：这四条命令语义由契约冻结，各插件重复描述
-// 只会漂移，故由外壳统一补（W3-57 D3：`call`/`stdio` 的「业务参数走 stdin」以前无处可见）。
+// cmdDocDefault 是外壳内置的契约命令说明：这几条命令语义由契约冻结，各插件重复描述
+// 只会漂移，故由外壳统一补（W3-57 D3：`call` 的「业务参数走 stdin」以前无处可见）。
 func cmdDocDefault(name string) (doc string, notes []string) {
 	switch name {
 	case "call":
@@ -197,12 +197,6 @@ func cmdDocDefault(name string) (doc string, notes []string) {
 				"业务参数一律来自 stdin invoke 帧的 `params`；本命令只认 `--data`，不接受任何业务开关（PLUGIN_CLI §3）。",
 				"invoke 帧骨架：{\"v\":1,\"id\":\"<请求ID>\",\"op\":\"invoke\",\"method\":\"<方法名>\",\"params\":{…}}",
 				"stdout 只输出协议帧；日志走 stderr 与 `<data>/logs/`。",
-			}
-	case "stdio":
-		return "常连协议形态：stdin/stdout 上跑 JSONL RPC 循环直到 EOF，供自测与调试（可手工连发多帧观察）。",
-			[]string{
-				"业务参数同样来自 stdin 的 invoke 帧 `params`；本命令只认 `--data`。",
-				"能跑 stdio 就等于能跑 call：两种形态共用同一份方法表，禁止 CLI 专用捷径（W3-18）。",
 			}
 	case "manifest":
 		return "输出插件 manifest（身份/版本/协议区间/能力/执行形态），`--out` 指定落盘文件；打包插件目录与注册表登记都取这份输出。", nil
@@ -233,7 +227,7 @@ func (a *App) Usage() {
 
 	// 契约命令清单：缺哪条一眼就能看出；可选的 systemone/images 不属于本表（D7 暂缓）。
 	// 一条都没注册则整段略过：gateway/core 不是插件，PLUGIN_CLI §2 对它们不适用，
-	// 写「缺少 call stdio manifest ping」只会误导（W3-57）。
+	// 写「缺少 call manifest ping」只会误导（W3-57）。
 	var have, miss []string
 	for _, m := range contractCmds {
 		if a.find(m) != nil {
@@ -340,8 +334,8 @@ func (a *App) cmdUsage(c *Command) {
 // exampleLine 合成一条示例命令行：带上本命令里「无默认值」的开关（至多 3 个）作为必填提示位。
 func (c *Command) exampleLine(n string) string {
 	parts := []string{n, c.Name}
-	if c.Name == "call" || c.Name == "stdio" {
-		// 这两条的输入是 stdin 一帧 invoke，示例必须把管道写出来才有指导意义
+	if c.Name == "call" {
+		// 输入是 stdin 一帧 invoke，示例必须把管道写出来才有指导意义
 		if d := c.FS.Lookup("data"); d != nil {
 			return fmt.Sprintf(`echo '{"v":1,"id":"1","op":"invoke","method":"ping","params":{}}' | %s %s --data <数据目录>`, n, c.Name)
 		}
@@ -480,7 +474,7 @@ func contains(list []string, s string) bool {
 	return false
 }
 
-// cmdList 渲染「(call, stdio, manifest, …)」，超过 6 个折叠成「… +N 个命令」。
+// cmdList 渲染「(call, manifest, …)」，超过 6 个折叠成「… +N 个命令」。
 func cmdList(cmds []string) string {
 	if len(cmds) == 0 {
 		return "(无)"

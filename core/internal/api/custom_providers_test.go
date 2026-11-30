@@ -22,9 +22,8 @@ func newProviderServer(t *testing.T) *Server {
 		t.Fatal(err)
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "workbuddy", Kind: "channel",
-		DefaultChannels: []meta.DefaultChannel{{ID: "workbuddy", Name: "WorkBuddy 国内版"}}}})
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "custom-api", Kind: "channel", Name: "自定义模型", MultiChannels: true}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "workbuddy", DefaultChannels: []meta.DefaultChannel{{ID: "workbuddy", Name: "WorkBuddy 国内版"}}}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "custom-api", Name: "自定义模型", MultiChannels: true}})
 	return &Server{Store: st, RT: rt, Pool: pool.New(time.Second, time.Second)}
 }
 

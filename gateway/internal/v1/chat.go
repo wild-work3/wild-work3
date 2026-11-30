@@ -13,6 +13,7 @@ import (
 
 	"wild-work3/main/gateway/internal/ipc"
 	"wild-work3/main/protocol/chat"
+	"wild-work3/main/protocol/cli"
 	"wild-work3/main/protocol/jsonl"
 	"wild-work3/main/protocol/rpc"
 )
@@ -24,6 +25,9 @@ type Handler struct {
 	KeyFn    func() string // 若设置则每次请求动态取 key（gateway 管理面可改）
 	CoreBase string        // core 管理面基址，如 http://127.0.0.1:7864
 	Version  map[string]string
+	// Trace 请求/响应落盘（W3-59，WW3_TRACE=1 才非 nil）：排障时能看到
+	// 客户端原始请求体、归一化结果、核心事件流与最终结果。
+	Trace *cli.Tracer
 }
 
 // Routes 注册 /v1/* 路由。
@@ -78,6 +82,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 		errJSON(w, http.StatusBadRequest, "请求体解析失败: "+err.Error(), "bad_params")
 		return
 	}
+	rawBody, _ := json.Marshal(body)
+	h.trace().Req("POST", "/v1/chat/completions", traceHeaders(r), rawBody)
 	// 入站归一化 + 图片降采样（纯函数，见 normalize.go / imageslim.go）
 	normalizeInbound(body)
 	req, err := toGenerateRequest(body)
@@ -87,6 +93,8 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	stream, _ := body["stream"].(bool)
 	id := newID()
+	h.trace().Event("normalized", map[string]any{"id": id, "stream": stream, "model": req.Model,
+		"msgs": len(req.Messages), "tools": len(req.Tools), "body": bodyOf(body)})
 
 	if !stream {
 		// 下游非流式 → 在流式管线完成后聚合（W3-13 #9）
@@ -113,6 +121,7 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	_, _, err = h.IPC.ChatStream(r.Context(), req, func(name string, data json.RawMessage) error {
 		var f map[string]any
 		_ = json.Unmarshal(data, &f)
+		h.trace().Frame(name, data)
 		switch name {
 		case "model.fallback":
 			// core 已决定改用备胎模型：记下并改写下游看到的 model（不写任何正文）
@@ -153,11 +162,13 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		// 已发出部分响应 → 只能报错终止，不得伪装正常收尾（R36）
+		h.trace().Error(kindOf(err), "channel", err.Error(), map[string]any{"stream": true, "model": req.Model})
 		send(map[string]any{"error": map[string]any{
 			"message": err.Error(), "type": kindOf(err), "code": kindOf(err), "scope": "channel",
 		}})
 		return
 	}
+	h.trace().Event("done", map[string]any{"model": outModel(), "stream": true, "fallback": fbModel != ""})
 	// 仅当未发出任何事件时才补一个空 delta，保证客户端有内容
 	if !sse.wroteAny() {
 		send(chunkDelta(id, created, outModel(), map[string]any{"role": "assistant", "content": ""}, nil))
@@ -177,6 +188,7 @@ func (h *Handler) aggregate(w http.ResponseWriter, r *http.Request, req *chat.Ge
 			fbModel = asString(f["to"])
 			return nil
 		}
+		h.trace().Frame(name, data)
 		acc.Add(name, f)
 		if name == "usage" {
 			var u chat.Usage
@@ -191,6 +203,7 @@ func (h *Handler) aggregate(w http.ResponseWriter, r *http.Request, req *chat.Ge
 	}
 	if err != nil {
 		kind := kindOf(err)
+		h.trace().Error(kind, "channel", err.Error(), map[string]any{"stream": false, "model": req.Model})
 		errJSON(w, statusForKind(kind), err.Error(), kind)
 		return
 	}

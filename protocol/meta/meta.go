@@ -1,14 +1,17 @@
 // Package meta 定义插件元数据（manifest）、能力清单与模型/资源信息结构（PLUGIN_PROTOCOL §3/§5）。
 package meta
 
-import "strings"
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
 
 // Manifest 插件元数据（控制面 initialize 上报，也用于清单/商店）。
 type Manifest struct {
 	ID           string       `json:"id"`
 	Name         string       `json:"name"`
 	Version      string       `json:"version"`
-	Kind         string       `json:"kind"` // channel | hook
 	Protocol     ProtocolRng  `json:"protocol"`
 	Execution    Execution    `json:"execution"`
 	Capabilities Capabilities `json:"capabilities,omitempty"`
@@ -24,6 +27,53 @@ type Manifest struct {
 	// UI 声明本插件的 Web 面板入口（主面板 / 设置面板各 0～N 个 slot）。
 	// 缺省（nil）表示无自定义 UI，gateway 不为其启动 serve 进程、不挂 /ext/<id>/*。
 	UI *UI `json:"ui,omitempty"`
+	// Tools 声明本插件提供的可选工具（供下游 agent 经 /tools/<plugin>/<tool> 调用）。
+	// 空表 = 无工具。工具默认不启用（Tool.DefaultEnabled=false），由用户人审后在面板里开启。
+	Tools []Tool `json:"tools,omitempty"`
+}
+
+// HasChannels 报告本插件是否声明渠道实例（default_channels 或 multi_channels）。
+//
+// 「渠道」不再是插件的一等分类（无 kind 字段）；一个插件只要能承载渠道实例
+// （预置 default_channels 或由用户自建 multi_channels），core 就能为它建渠道实例。
+// 拦截器、纯工具插件等不声明渠道实例的插件返回 false。
+func (m Manifest) HasChannels() bool {
+	return len(m.DefaultChannels) > 0 || m.MultiChannels
+}
+
+// 插槽（slot）：宿主侧的插入点。插件通过**能力声明**（而非分类字段）注册到零个或多个插槽。
+// 术语约定：宿主侧插入点叫「插槽/slot」，插件侧对应的声明叫「能力」——二者一一对应，
+// 但视角不同（宿主决定有哪些插槽，插件决定注册哪些能力）。
+//
+// UI 因出现位置不同拆成两个平级插槽：主面板标签（仪表盘）与设置面板标签（配置界面）。
+const (
+	SlotHook      = "hook"      // 拦截器：conversation 含 hook.stream / request.prepare
+	SlotModel     = "model"     // 模型服务：chat.generate / systemone.decide / images.generate（标准或准标准 API）
+	SlotDashboard = "dashboard" // 仪表盘：ui.main 非空（主面板标签）
+	SlotSettings  = "settings"  // 配置界面：ui.settings 非空（设置面板标签）
+	SlotTool      = "tool"      // 工具：tools[] 非空
+)
+
+// Slots 返回本插件注册的插槽列表（按固定顺序：model/hook/dashboard/settings/tool）。
+// 仅供展示/分组用；运行时事实仍是 capabilities 与结构化字段。
+func (m Manifest) Slots() []string {
+	var out []string
+	if m.Capabilities.HasConversation("chat.generate") || m.Capabilities.HasControl("systemone.decide") || m.Capabilities.HasControl("images.generate") {
+		out = append(out, SlotModel)
+	}
+	if m.Capabilities.HasConversation("hook.stream") || m.Capabilities.HasConversation("request.prepare") {
+		out = append(out, SlotHook)
+	}
+	if m.UI != nil && len(m.UI.Main) > 0 {
+		out = append(out, SlotDashboard)
+	}
+	if m.UI != nil && len(m.UI.Settings) > 0 {
+		out = append(out, SlotSettings)
+	}
+	if len(m.Tools) > 0 {
+		out = append(out, SlotTool)
+	}
+	return out
 }
 
 // UI 插件（或 core/gateway 等内建组件）向宿主注册的 Web 面板入口。
@@ -81,19 +131,17 @@ type ProtocolRng struct {
 	Max int `json:"max"`
 }
 
-// Execution 进程执行模式（PLUGIN_PROTOCOL §3.1，W3-20 定案）。
+// Execution 进程执行模式（PLUGIN_PROTOCOL §3.1，W3-20 定案；W3-65 收敛为单形态）。
 //
-// 两种形态，与 main/protocol/plugin 的 ModeCall / ModeStdio 对应：
-//   - "call"  一次性：一个 invoke 一个进程，写完 result 即退出（渠道插件的默认形态，无常驻）
-//   - "stdio" 常连：进程常驻，stdin/stdout 上反复 invoke（拦截器插件用，按需拉起后常驻）
+// 只有 "call" 一个合法值：一个 invoke 一个进程，写完 result 即退出，无常驻。
+// 字段留空视同 "call"（老插件与手写 manifest 的便利，不构成承诺）。
 //
-// 渠道插件两种形态都实现（core 一律用 call，CLI 自测用 stdio 复现同一条链路）；
-// 字段留空视同 "call"（老插件兼容）。
+// 早期的 "stdio"（常连 JSONL RPC 循环）已按 W3-65 删除：core 从不使用它，
+// 它只服务于测试/调试，而名字与 core 自身的 `ipc` 运行形态混淆。
 type Execution struct {
-	Control            string `json:"control"`                        // call | stdio
-	Conversation       string `json:"conversation"`                   // call | stdio
-	MaxWorkers         int    `json:"max_workers,omitempty"`          // 调用方并发上限提示（0=不限）
-	IdleTimeoutSeconds int    `json:"idle_timeout_seconds,omitempty"` // stdio 常连形态的空闲回收秒数
+	Control      string `json:"control"`               // 只能 "call"（留空同 call）
+	Conversation string `json:"conversation"`          // 只能 "call"（留空同 call）
+	MaxWorkers   int    `json:"max_workers,omitempty"` // 调用方并发上限提示（0=不限）
 }
 
 // Capabilities 按角色分组的能力集。
@@ -115,6 +163,90 @@ func contains(list []string, s string) bool {
 		}
 	}
 	return false
+}
+
+// Tool 插件声明的一个可选工具（供下游 agent 经 /tools/<plugin>/<tool> 调用）。
+//
+// 工具不是新 RPC 层，而是覆盖在既有控制面方法（capabilities.control）上的**元数据装饰层**：
+// 它把“某个方法”重新包装成一个有描述、有参数 Schema、默认关闭的 agent 工具。
+// 执行路径**只有一条**：`RT.Call(plugin, method, params)` —— 因此并发配额、超时、
+// errkind 分类、trace、日志全部自动继承，不存在任何旁路。
+//
+// 淘汰的旧设计（勿恢复）：exec{kind:rpc|cli|http|doc} 四分类。`cli` 会 spawn 插件自身命令、
+// 绕开并发信号量与 errkind；`http` 从未实现；`doc` 不是执行形态而是“没有执行体”。
+// 契约：protocol/docs/PLUGIN_TOOLS.md（W3-66 / W3-67）。
+//
+// W3-30 的 systemone.decide / images.generate 是标准可选能力，**不走**本机制（它们有自己的
+// /v1/* 端点与 capabilities.control 声明）。
+type Tool struct {
+	ID             string          `json:"id"`                        // ^[a-z][a-z0-9-]{1,40}$，插件内唯一
+	Description    string          `json:"description"`               // 注入目录/手册/OpenAPI 用的描述
+	Params         json.RawMessage `json:"params,omitempty"`          // 参数 JSON Schema（顶层必为 object）
+	Method         string          `json:"method"`                    // 必填：控制面方法名，必须在 capabilities.control 声明
+	Output         string          `json:"output,omitempty"`          // json | text（空 = json：原样回 result）
+	TimeoutSeconds int             `json:"timeout_seconds,omitempty"` // 0 = 用调用方默认
+	DefaultEnabled bool            `json:"default_enabled,omitempty"` // true = 安装即启用；缺省 false（人审）
+}
+
+// Tool 的 Output 取值（空串视同 json）。
+//
+// 只有两种：rpc 的 result 本来就是 JSON。`text` 表示“result 是 JSON 字符串，解包成纯文本回”。
+// 曾经的 file / stream 从未实现，已删——要流式请走 capabilities.conversation。
+const (
+	ToolOutputJSON = "json"
+	ToolOutputText = "text"
+)
+
+// ValidToolID 校验工具 id：^[a-z][a-z0-9-]{1,40}$（总长 2~41）。
+func ValidToolID(id string) bool {
+	if len(id) < 2 || len(id) > 41 {
+		return false
+	}
+	if id[0] < 'a' || id[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(id); i++ {
+		c := id[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+// Validate 校验单个工具的声明一致性（id / description / method 必填 / output / params Schema）。
+// 能力级一致性（method ∈ capabilities.control）由调用方（core/conformance）
+// 在拿到完整 manifest 后校验，此处只做结构级校验。
+func (t Tool) Validate() error {
+	if !ValidToolID(t.ID) {
+		return fmt.Errorf("工具 id 非法（要求 ^[a-z][a-z0-9-]{1,40}$）: %q", t.ID)
+	}
+	if strings.TrimSpace(t.Description) == "" {
+		return fmt.Errorf("工具 %s 缺少 description", t.ID)
+	}
+	if strings.TrimSpace(t.Method) == "" {
+		return fmt.Errorf("工具 %s 缺少 method（必须指向一个 capabilities.control 方法）", t.ID)
+	}
+	if t.Output != "" {
+		switch t.Output {
+		case ToolOutputJSON, ToolOutputText:
+		default:
+			return fmt.Errorf("工具 %s: output 非法 %q（应 json|text）", t.ID, t.Output)
+		}
+	}
+	if t.TimeoutSeconds < 0 {
+		return fmt.Errorf("工具 %s: timeout_seconds 不能为负", t.ID)
+	}
+	if len(t.Params) > 0 {
+		var v any
+		if err := json.Unmarshal(t.Params, &v); err != nil {
+			return fmt.Errorf("工具 %s: params 不是合法 JSON: %v", t.ID, err)
+		}
+		if _, ok := v.(map[string]any); !ok {
+			return fmt.Errorf("工具 %s: params 必须是 JSON 对象（Schema）", t.ID)
+		}
+	}
+	return nil
 }
 
 // ModelInfo 模型信息（models.list，PLUGIN_PROTOCOL §5.2）。允许 null 的字段用指针/零值区分。

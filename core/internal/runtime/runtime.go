@@ -23,10 +23,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -74,10 +74,11 @@ type Plugin struct {
 // Manager 插件进程管理器。
 type Manager struct {
 	mu      sync.Mutex
-	plugins map[string]*Plugin       // plugin_id -> plugin
-	sem     map[string]chan struct{} // plugin_id -> 并发信号量（懒建）
-	lastUse map[string]time.Time     // 分组键（渠道实例 ID）-> 上次调用时间（批量间隔用）
-	cache   map[string]cachedMsg     // "plugin|method" -> 缓存结果（config.schema 等静态元数据）
+	plugins map[string]*Plugin        // plugin_id -> plugin
+	sem     map[string]chan struct{}  // plugin_id -> 并发信号量（懒建）
+	lastUse map[string]time.Time      // 分组键（渠道实例 ID）-> 上次调用时间（批量间隔用）
+	cache   map[string]cachedMsg      // "plugin|method" -> 缓存结果（config.schema 等静态元数据）
+	refresh map[string]*refreshFlight // core 内同一凭据的在途刷新
 	workDir string
 	dataDir string
 	log     *cli.Logger // 可选：core 注入后拦截器链的告警写入 core.log
@@ -92,7 +93,7 @@ type cachedMsg struct {
 	at  time.Time
 }
 
-// New 创建管理器；pluginsDir 为插件安装根目录（W3-58：`<plugins>/<id>@<kind>/`，无版本层），
+// New 创建管理器；pluginsDir 为插件安装根目录（W3-58：`<plugins>/<id>/`，裸 ID 无版本层），
 // dataDir 为共享数据根（插件 `--data` 指向它；stat/logs/config.json 都在其下）。
 func New(pluginsDir, dataDir string) *Manager {
 	return &Manager{
@@ -100,6 +101,7 @@ func New(pluginsDir, dataDir string) *Manager {
 		sem:     map[string]chan struct{}{},
 		lastUse: map[string]time.Time{},
 		cache:   map[string]cachedMsg{},
+		refresh: map[string]*refreshFlight{},
 		workDir: pluginsDir,
 		dataDir: dataDir,
 	}
@@ -143,93 +145,16 @@ func (m *Manager) PluginDataDir(pluginID string) string {
 
 // NotFoundError 旧布局检测：明确报错而非静默兼容（W3-58 未正式发版，不做迁移）。
 var (
-	errLegacyLayout = fmt.Errorf("检测到旧布局（<id>/<ver>/ 或 manifest.json）：W3-58 起插件目录必须是 <id>@<kind>/，请清理后重装")
+	errLegacyLayout = fmt.Errorf("检测到旧布局（<id>/<ver>/ 或 <id>@<kind>/ 目录）：插件目录必须是裸 plugins/<id>/，请清理后重装")
+	// versionDirRe 匹配旧布局里 `<ver>` 子目录（如 1.0.0）。
+	versionDirRe = regexp.MustCompile(`^\d+\.\d+(\.\d+)?$`)
 )
 
-// preparePluginData 备好插件的数据根：<core data>/plugins/<id>/（0700），并把旧布局
-// （<plugins>/<id>/{auths,logs,stat}，即可变量混在安装根里）搬进来。
+// Discover 扫描插件目录（W3-58）：每个插件一个裸 `plugins/<id>/` 目录，**没有版本层、没有 manifest.json**。
 //
-// 建目录是必须的：新数据根不像安装根那样天然存在，而插件侧不保证自己 MkdirAll。
-// 迁移是 W3-37 定案 4「除 auths 外无向前兼容义务」允许的唯一例外——凭据弄丢就是事故，
-// 而布局旧一点不影响可用性。
-//
-// 保守规则：数据根里已有**同名且有内容**的子目录时不动（绝不能拿新数据盖掉旧凭据），
-// 只记一条待人工合并；空壳目录（旧脚本 mkdir 出来的）让位。rename 失败（跨盘，或
-// Windows 下插件进程还占着日志）退化为复制并保留源。
-func (m *Manager) preparePluginData(installName, pluginID string) {
-	root := m.PluginDataDir(pluginID)
-	if err := os.MkdirAll(root, 0o700); err != nil {
-		m.logf("创建插件数据根 %s 失败: %v", root, err)
-		return
-	}
-	for _, sub := range []string{cli.SubAuths, cli.SubLogs, cli.SubStat} {
-		src := filepath.Join(m.workDir, installName, sub)
-		if st, err := os.Stat(src); err != nil || !st.IsDir() {
-			continue
-		}
-		dst := filepath.Join(root, sub)
-		if st, err := os.Stat(dst); err == nil && st.IsDir() && !dirEmpty(dst) {
-			m.logf("旧数据未迁移：%s 已有内容，需人工合并 src=%s", dst, src)
-			continue
-		}
-		if dirEmpty(dst) {
-			_ = os.Remove(dst) // 空壳让位，下面整目录 rename 过去
-		}
-		if err := os.Rename(src, dst); err == nil {
-			m.infof("迁移插件数据 %s -> %s", src, dst)
-			continue
-		} else if cerr := copyTree(src, dst); cerr != nil {
-			m.logf("迁移插件数据 %s 失败: rename=%v copy=%v", src, err, cerr)
-			continue
-		}
-		// 复制成功：源留着会让「安装树只剩 exe+manifest」的假设继续成立不了，尽量清掉；
-		// 清不掉（日志句柄被占）也只是多一层旧目录，不影响正确性。
-		if rmErr := os.RemoveAll(src); rmErr != nil {
-			m.infof("迁移插件数据（复制，源暂时删不掉）%s -> %s: %v", src, dst, rmErr)
-		} else {
-			m.infof("迁移插件数据（复制）%s -> %s", src, dst)
-		}
-	}
-}
-
-// dirEmpty 判目录是否无条目（旧布局里常有只建了壳的 auths/logs/stat，不该挡住迁移）。
-func dirEmpty(p string) bool {
-	f, err := os.Open(p)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	_, err = f.ReadDir(1)
-	return err == io.EOF
-}
-
-// copyTree 递归复制目录（rename 不可用时的退路；权限统一收到 0700/0600，凭据目录不能泄）。
-func copyTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(src, p)
-		if err != nil {
-			return err
-		}
-		tgt := filepath.Join(dst, rel)
-		if d.IsDir() {
-			return os.MkdirAll(tgt, 0o700)
-		}
-		b, err := os.ReadFile(p)
-		if err != nil {
-			return err
-		}
-		return os.WriteFile(tgt, b, 0o600)
-	})
-}
-
-// Discover 扫描插件目录（W3-58）：每个插件一个 `<id>@<kind>` 目录，**没有版本层、没有 manifest.json**。
-//
-// 身份来自目录名（两端定位：以 `@channel`/`@hook` 结尾，剩下整段为 id），入口来自 `entry.json`
-// （多文件/解释器插件）或目录内唯一的可执行文件（单二进制插件）。元数据靠对入口跑一次
-// `manifest` 获得，**只放内存**（Plugin.Met），不落盘——文件缓存迟早会与 exe 漂移。
+// 目录名即插件 ID（插槽制：无 channel/hook 分类，插件身份 = 它注册的能力）；入口来自
+// `entry.json`（多文件/解释器插件）或目录内唯一的可执行文件（单二进制插件）。元数据靠对入口
+// 跑一次 `manifest` 获得，**只放内存**（Plugin.Met），不落盘——文件缓存迟早会与 exe 漂移。
 func (m *Manager) Discover() error {
 	// 重新扫描意味着插件可能已升级，静态元数据缓存（config.schema）必须失效。
 	m.ClearCache()
@@ -243,8 +168,8 @@ func (m *Manager) Discover() error {
 	// 收集候选目录（先只读目录名与入口，不 spawn 进程），再用有界并发跑 manifest。
 	// 串行 spawn 20 个进程冷启动实测 ~1s；并发 4 个降到 ~200ms（W3-63 启动提速）。
 	type cand struct {
-		id, kind, dir string
-		cmd           Entry
+		id, dir string
+		cmd     Entry
 	}
 	var cands []cand
 	for _, e := range ents {
@@ -253,15 +178,12 @@ func (m *Manager) Discover() error {
 		}
 		name := e.Name()
 		// 安装半成品与升级备份不参选（都是我们自己按规则生成的）
-		if strings.HasPrefix(name, ".tmp") || strings.HasSuffix(strings.ToLower(name), ".bak.zip") {
+		if strings.HasPrefix(name, ".") || strings.HasSuffix(strings.ToLower(name), ".bak.zip") {
 			continue
 		}
-		id, kind, ok := ParsePluginDirName(name)
-		if !ok {
-			// 旧布局（<id>/<ver>/ 或 <id> 目录）残留：明确报可读原因，不静默兼容（W3-58 未发版）
-			if _, err := os.Stat(filepath.Join(m.workDir, name, "current")); err == nil {
-				m.logf("%s: %v", name, errLegacyLayout) // 必须进 core.log：只写 stderr 的话现场只能看到「/core/plugins 为空」
-			}
+		// 旧布局（<id>/<ver>/ 或 <id>@<kind>/ 目录）残留：明确报可读原因，不静默兼容（W3-58 未发版）
+		if strings.Contains(name, "@") || looksLegacyPluginDir(filepath.Join(m.workDir, name)) {
+			m.logf("%s: %v", name, errLegacyLayout) // 必须进 core.log：只写 stderr 的话现场只能看到「/core/plugins 为空」
 			continue
 		}
 		dir := filepath.Join(m.workDir, name)
@@ -270,16 +192,16 @@ func (m *Manager) Discover() error {
 			m.logf("%s: %v", name, cerr)
 			continue
 		}
-		cands = append(cands, cand{id: id, kind: kind, dir: dir, cmd: cmd})
+		cands = append(cands, cand{id: name, dir: dir, cmd: cmd})
 	}
 
 	// 有界并发跑 manifest：最多 DiscoverMaxConcurrent（4）个插件进程同时在跑，
 	// 避免冷启动时 20 个进程一起 spawn 互相抢占（Windows 进程创建昂贵）。
 	sem := make(chan struct{}, DiscoverMaxConcurrent)
 	type result struct {
-		c    cand
-		man  meta.Manifest
-		err  error
+		c   cand
+		man meta.Manifest
+		err error
 	}
 	resCh := make(chan result, len(cands))
 	var wg sync.WaitGroup
@@ -308,8 +230,8 @@ func (m *Manager) Discover() error {
 			continue
 		}
 		// 目录名与自报身份必须一致，否则就是装错了/残留了别的版本
-		if r.man.ID != c.id || (r.man.Kind != "" && r.man.Kind != c.kind) {
-			m.logf("%s: 入口自报 id=%q kind=%q，与目录名不符", c.id, r.man.ID, r.man.Kind)
+		if r.man.ID != c.id {
+			m.logf("%s: 入口自报 id=%q，与目录名不符", c.id, r.man.ID)
 			continue
 		}
 		m.Register(&Plugin{Met: r.man, Exe: c.cmd.Exe, Args: c.cmd.Args, Dir: c.dir, Source: "official"})
@@ -317,17 +239,74 @@ func (m *Manager) Discover() error {
 	return nil
 }
 
-// ParsePluginDirName 解析 `<id>@<kind>` 目录名（W3-58）。
-//
-// **按后缀匹配而不是按分隔符切**：渠道 ID 允许 `-`/`_`，切分必错；kind 是封闭集合，
-// 只需判断后缀即可，剩余整段就是 id。
-func ParsePluginDirName(name string) (id, kind string, ok bool) {
-	for _, k := range []string{"channel", "hook"} {
-		if rest, hit := strings.CutSuffix(name, "@"+k); hit && rest != "" {
-			return rest, k, true
+// looksLegacyPluginDir 判断目录是否旧布局（<id>/<ver>/ 多版本结构）残留。
+// 只靠结构特征（有 current 或版本号子目录），不靠目录名猜，避免误删用户自建的目录。
+func looksLegacyPluginDir(dir string) bool {
+	if _, err := os.Stat(filepath.Join(dir, "current")); err == nil {
+		return true
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, e := range ents {
+		if e.IsDir() && versionDirRe.MatchString(e.Name()) {
+			return true
 		}
 	}
-	return "", "", false
+	return false
+}
+
+// ManifestSnapshot 聚合所有插件 manifest 的磁盘缓存（<data>/manifests.json，派生快照）。
+//
+// 只用于展示/服务（/core/tools、gateway 对表），**运行时事实仍是内存里的 Plugin.Met**（W3-58
+// 「manifest 只放内存」）；本文件在 Discover / 安装 / 卸载 / 升级后重建，绝不反向作为运行依据。
+type ManifestSnapshot struct {
+	Version     int                      `json:"version"`
+	GeneratedAt string                   `json:"generated_at"` // RFC3339
+	Plugins     map[string]meta.Manifest `json:"plugins"`      // plugin_id -> manifest
+}
+
+const manifestSnapshotVersion = 1
+
+// ManifestSnapshotPath 磁盘缓存路径。
+func (m *Manager) ManifestSnapshotPath() string { return filepath.Join(m.dataDir, "manifests.json") }
+
+// WriteManifestSnapshot 把内存里已注册的 manifest 聚合成快照写盘（tmp+rename）。
+func (m *Manager) WriteManifestSnapshot() error {
+	m.mu.Lock()
+	snap := ManifestSnapshot{
+		Version:     manifestSnapshotVersion,
+		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
+		Plugins:     make(map[string]meta.Manifest, len(m.plugins)),
+	}
+	for id, p := range m.plugins {
+		snap.Plugins[id] = p.Met
+	}
+	m.mu.Unlock()
+	b, err := json.MarshalIndent(snap, "", "  ")
+	if err != nil {
+		return err
+	}
+	path := m.ManifestSnapshotPath()
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+// ReadManifestSnapshot 读磁盘快照（文件缺失/坏 JSON 返回 nil；调用方自行降级）。
+func ReadManifestSnapshot(path string) *ManifestSnapshot {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var snap ManifestSnapshot
+	if err := json.Unmarshal(b, &snap); err != nil || snap.Version != manifestSnapshotVersion {
+		return nil
+	}
+	return &snap
 }
 
 // entryFile 是多文件插件声明启动命令行的固定文件名（单二进制插件不需要它）。
@@ -429,55 +408,6 @@ func head(b []byte, n int) string {
 	return string(b)
 }
 
-// resolveExe 定插件可执行文件。可执行文件名是**建议性约定**（W3-25），不是强契约：
-// `chatgpt-cli` 这类不按 `-ext`/`-hook` 命名的仓是合法的（用户 m00634 明确），manifest.id 才是身份。
-//
-// 解析顺序：① 约定名 `<id>-ext`/`<id>-hook`（按 kind 定优先级，另一形态作兜底，兼容早期把
-// hook 打包成 `-ext` 的包）→ ② 裸 id 名（如 `chatgpt.exe`）→ ③ 目录扫描兜底：取目录里唯一
-// 的可执行文件（≥2 个时优先带 manifest.id 词干的那个）。全找不到返回空串，由调用方显式跳过，
-// 不再返回编造路径（旧实现会假加载、到调用时才炸，见 AGENTS.md 陷阱 56①）。
-func resolveExe(vdir, id, kind string) string {
-	first, second := "-ext", "-hook"
-	if kind == "hook" {
-		first, second = second, first
-	}
-	names := []string{id + first, id + first + ".exe", id + second, id + second + ".exe", id, id + ".exe"}
-	for _, n := range names {
-		if st, err := os.Stat(filepath.Join(vdir, n)); err == nil && !st.IsDir() {
-			return filepath.Join(vdir, n)
-		}
-	}
-	// ③ 目录扫描：可执行文件叫什么不做约束，目录里实际存在什么就认什么
-	ents, err := os.ReadDir(vdir)
-	if err != nil {
-		return ""
-	}
-	var cands []string
-	for _, e := range ents {
-		if e.IsDir() || !isExeName(e.Name()) {
-			continue
-		}
-		cands = append(cands, e.Name())
-	}
-	switch len(cands) {
-	case 0:
-		return "" // 没有任何可执行文件：显式失败好过假加载
-	case 1:
-		return filepath.Join(vdir, cands[0])
-	}
-	// 多个候选：优先 id 词干命中（如 id=chatgpt、目录里有 chatgpt.exe 与别的工具），同分取字典序最小（稳定）
-	pick := cands[0]
-	for _, c := range cands[1:] {
-		if strings.HasPrefix(c, id) && !strings.HasPrefix(pick, id) {
-			pick = c
-		}
-		if c < pick {
-			pick = c
-		}
-	}
-	return filepath.Join(vdir, pick)
-}
-
 // isExeName 判定目录项是否像可执行文件（.exe/.bat/.cmd/无后缀；排除文档与数据类已知非二进制）
 func isExeName(name string) bool {
 	low := strings.ToLower(name)
@@ -532,7 +462,7 @@ func (m *Manager) release(pluginID string) {
 // params 可以是任意可 JSON 序列化值，约定控制面方法至少带 {"config": ...}。
 // 返回插件写回的 result 帧；err 为传输层/RPC 层错误（插件业务错误在 msg.Error 里）。
 func (m *Manager) Call(ctx context.Context, pluginID, method string, params any) (jsonl.Msg, error) {
-	return m.call(ctx, "", pluginID, method, params, nil)
+	return m.controlCall(ctx, "", pluginID, method, params)
 }
 
 // CallGroup 带并发分组键的一次调用（group 应为**渠道实例 ID**）。
@@ -541,7 +471,7 @@ func (m *Manager) Call(ctx context.Context, pluginID, method string, params any)
 // 同一插件的不同区域实例（q-cn / q-com、wb-cn / wb-global）连的是不同上游，
 // 不该互相等 200ms。并发配额（max_workers）仍按 pluginID 算。
 func (m *Manager) CallGroup(ctx context.Context, group, pluginID, method string, params any) (jsonl.Msg, error) {
-	return m.call(ctx, group, pluginID, method, params, nil)
+	return m.controlCall(ctx, group, pluginID, method, params)
 }
 
 // call 是调用实现。group 是「同一上游」标识（渠道实例 ID），留空时退化为 pluginID。
@@ -699,7 +629,7 @@ func (m *Manager) CallByPlugin(ctx context.Context, jobs []Job) ([]jsonl.Msg, []
 						continue
 					}
 				}
-				out[i], errs[i] = m.call(ctx, jobs[i].Group, jobs[i].PluginID, jobs[i].Method, jobs[i].Params, nil)
+				out[i], errs[i] = m.controlCall(ctx, jobs[i].Group, jobs[i].PluginID, jobs[i].Method, jobs[i].Params)
 			}
 		}(idxs)
 	}

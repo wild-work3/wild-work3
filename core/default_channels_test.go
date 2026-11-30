@@ -15,7 +15,7 @@ func TestSeedDefaultChannelsPreservesExistingAndReinstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "one", Kind: "channel", DefaultChannels: []meta.DefaultChannel{{ID: "one", Name: "Initial", Config: map[string]any{"region": "default"}}, {ID: "", Name: "invalid"}}}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "one", DefaultChannels: []meta.DefaultChannel{{ID: "one", Name: "Initial", Config: map[string]any{"region": "default"}}, {ID: "", Name: "invalid"}}}})
 	if err := seedDefaultChannels(st, rt); err != nil {
 		t.Fatal(err)
 	}
@@ -60,8 +60,7 @@ func TestSeedDefaultChannelsRespectsRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "one", Kind: "channel",
-		DefaultChannels: []meta.DefaultChannel{{ID: "one", Name: "初始"}}}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "one", 		DefaultChannels: []meta.DefaultChannel{{ID: "one", Name: "初始"}}}})
 	if err := seedDefaultChannels(st, rt); err != nil {
 		t.Fatal(err)
 	}
@@ -86,8 +85,7 @@ func TestSeedDefaultChannelsRespectsRename(t *testing.T) {
 	}
 	// 自建实例（无 DefaultID）不受影响：另一个声明了同名 def.ID 的插件仍可正常预置
 	rt2 := runtime.New(t.TempDir(), t.TempDir())
-	rt2.Register(&runtime.Plugin{Met: meta.Manifest{ID: "two", Kind: "channel",
-		DefaultChannels: []meta.DefaultChannel{{ID: "two", Name: "第二个"}}}})
+	rt2.Register(&runtime.Plugin{Met: meta.Manifest{ID: "two", 		DefaultChannels: []meta.DefaultChannel{{ID: "two", Name: "第二个"}}}})
 	if err := seedDefaultChannels(st, rt2); err != nil {
 		t.Fatal(err)
 	}

@@ -11,7 +11,7 @@ package gw
 
 import (
 	"context"
-	"encoding/json"
+
 	"fmt"
 	"io"
 	"net/http"
@@ -395,7 +395,7 @@ func (s *Server) installBundled(dir string) ([]string, error) {
 	have := map[string]string{}
 	if list, err := s.Store.List(); err == nil {
 		for _, p := range list {
-			have[p.ID] = p.Current
+			have[p.ID] = p.Version
 		}
 	}
 	var done []string
@@ -405,28 +405,53 @@ func (s *Server) installBundled(dir string) ([]string, error) {
 			continue
 		}
 		stem := strings.TrimSuffix(name, ".manifest.json")
-		exePath := filepath.Join(dir, stem)
-		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(exePath), ".exe") {
-			exePath += ".exe"
+		exePath := findBundleExe(dir, stem)
+		if exePath == "" {
+			continue // 没有配套可执行文件，跳过（不是插件条目）
 		}
-		if _, err := os.Stat(exePath); err != nil {
-			continue // 没有配套 exe，跳过（不是插件条目）
-		}
-		if err := s.Store.InstallBundle(exePath, filepath.Join(dir, name)); err != nil {
+		mb, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
 			return done, err
 		}
-		var man struct {
-			ID      string `json:"id"`
-			Version string `json:"version"`
+		p, err := s.Store.InstallLocal(exePath, mb)
+		if err != nil {
+			return done, err
 		}
-		if b, err := os.ReadFile(filepath.Join(dir, name)); err == nil {
-			_ = json.Unmarshal(b, &man)
-		}
-		if man.ID != "" && have[man.ID] != man.Version {
-			done = append(done, man.ID+"@"+man.Version)
+		if have[p.ID] != p.Version {
+			done = append(done, p.ID+"@"+p.Version)
 		}
 	}
 	return done, nil
+}
+
+// findBundleExe 在 main.zip 解包目录里找某个官方样板的入口。
+//
+// 官方样板的可执行文件名不写死（Windows 可能是 .exe，也可能被换成 .cmd/.bat 包装，
+// 非 Windows 无后缀），按 `<stem>` 前缀匹配可执行文件即可；多个候选时取字典序最小（稳定）。
+func findBundleExe(dir, stem string) string {
+	cands := []string{stem + ".exe", stem}
+	if runtime.GOOS == "windows" {
+		cands = append(cands, stem+".cmd", stem+".bat")
+	}
+	for _, c := range cands {
+		if st, err := os.Stat(filepath.Join(dir, c)); err == nil && !st.IsDir() {
+			return filepath.Join(dir, c)
+		}
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	for _, e := range ents {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), stem) {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(e.Name())) {
+		case ".exe", ".cmd", ".bat", ".sh", "":
+			return filepath.Join(dir, e.Name())
+		}
+	}
+	return ""
 }
 
 // updateRollback 把 .old 改回原位（core 唯一可用的回滚路径）。

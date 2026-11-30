@@ -310,9 +310,14 @@ $$all('.mtab').forEach((b) => b.addEventListener('click', () => switchTab(b.data
 // 支持 #accounts / #usage / #stats / #models / #plugins / #settings。
 function routeFromHash() {
   const h = (location.hash || '').replace('#', '');
-  if (h === 'settings') { $$('#btnSettings').click(); return; }
-  if (h && ['accounts', 'usage', 'stats', 'fees', 'plugins'].includes(h)) {
-    const name = h === 'fees' ? 'fees' : h;
+  if (h === 'settings') {
+    if (window.self !== window.top) document.documentElement.classList.add('settings-view');
+    $$('#btnSettings').click(); return;
+  }
+  document.documentElement.classList.remove('settings-view');
+  $$('#settingsOverlay').classList.add('hidden');
+  if (h && ['accounts', 'usage', 'stats', 'fees', 'models', 'plugins'].includes(h)) {
+    const name = h === 'models' ? 'fees' : h;
     switchTab(name);
   }
 }
@@ -527,7 +532,7 @@ let channelButtons = [];      // 普通渠道实例（已启用）
 let providerPlugins = [];     // 实例由用户自建的插件
 async function loadChannelButtons() {
   const [chans, plugs] = await Promise.all([api('/core/channels'), api('/core/plugins')]);
-  providerPlugins = (plugs || []).filter((p) => p.installed && p.multi_channels && p.kind !== 'hook');
+  providerPlugins = (plugs || []).filter((p) => p.installed && p.multi_channels);
   const multi = new Set(providerPlugins.map((p) => p.plugin_id));
   // providerIds 含所有实例（含停用），按 ID 定序，保证配色/排序不随启用状态跳变
   state.providerIds = chans.filter((c) => multi.has(c.plugin_id)).map((c) => c.channel_id).sort();
@@ -991,8 +996,8 @@ async function autoRefreshEmptyFee() {
   try {
     await api('/core/channels/' + encodeURIComponent(active.channel) + '/models/refresh', { method: 'POST' });
     toast('已自动拉取 ' + chName(active.channel) + ' 的模型清单', 'ok');
+    safe(loadFees());
   } catch (err) { toast('自动拉取模型失败：' + err.message, 'err'); }
-  safe(loadFees());
 }
 
 // feeBalance：渠道积分余额（credit_sum 是字符串口径；<=0 或缺失不显示角标）
@@ -1083,6 +1088,7 @@ $$('#feeTabs').addEventListener('click', (e) => {
   feesActive = t.dataset.feech;
   renderFeesTabs();
   renderFeesTable();
+  safe(autoRefreshEmptyFee());
 });
 $$('#feeList').addEventListener('click', async (e) => {
   // 点模型 ID 复制到剪贴板（旧版 fee-model-copy 同交互）
@@ -1181,25 +1187,47 @@ async function loadStore() {
   });
 }
 
-// ---------- 插件分组渲染（W3-xx：渠道插件与拦截器分开两类展示） ----------
-// 官方内置插件永远排各自类别第一：custom-api（渠道）/ loopguard（拦截器）；其余按 plugin_id 字典序。
-const KIND_LABEL = { channel: '渠道', hook: '拦截器', main: '主程序' };
+// ---------- 插件分组渲染（插槽制：按能力分组，一个插件可同时出现在多个组） ----------
+// 官方内置插件永远排最前：custom-api（模型服务）/ agent（拦截器）；其余按 plugin_id 字典序。
+const SLOT_LABEL = { model: '模型服务', hook: '拦截器', dashboard: '仪表盘', settings: '配置界面', tool: '工具', main: '主程序' };
+const SLOT_ICON = { model: 'plug', hook: 'shield', dashboard: 'layout', settings: 'settings', tool: 'wrench', main: 'cpu' };
+function pluginSlots(p) {
+  // 优先用后端推导的 slots；没有（旧数据/商店条目）就从前端可见字段推导。
+  if (Array.isArray(p.slots) && p.slots.length) return p.slots;
+  const caps = p.capabilities || {};
+  const ctl = caps.control || [], conv = caps.conversation || [];
+  const s = [];
+  if (conv.includes('chat.generate') || ctl.includes('systemone.decide') || ctl.includes('images.generate')) s.push('model');
+  if (conv.includes('hook.stream') || conv.includes('request.prepare')) s.push('hook');
+  if (p.ui) { if (p.ui.main && p.ui.main.length) s.push('dashboard'); if (p.ui.settings && p.ui.settings.length) s.push('settings'); }
+  if (p.tools) s.push('tool');
+  return s.length ? s : ['model'];
+}
 function sortPlugins(list) {
-  const pin = (p) => (p.plugin_id === 'custom-api' || p.plugin_id === 'loopguard' ? 0 : 1);
+  const pin = (p) => (p.plugin_id === 'custom-api' || p.plugin_id === 'agent' ? 0 : 1);
   return (list || []).slice().sort((a, b) => pin(a) - pin(b)
     || (a.plugin_id < b.plugin_id ? -1 : a.plugin_id > b.plugin_id ? 1 : 0));
 }
 function pluginGroupsHTML(list, renderCard) {
   const sorted = sortPlugins(list);
-  const chs = sorted.filter((p) => p.kind !== 'hook');
-  const hooks = sorted.filter((p) => p.kind === 'hook');
-  const block = (title, arr) => arr.length
-    ? `<div class="pl-group"><div class="pl-group-title">${title}<span class="pl-group-n">${arr.length}</span></div><div class="exit">${arr.map(renderCard).join('')}</div></div>`
-    : '';
-  return block('渠道插件', chs) + block('拦截器', hooks);
+  // 按每个插件的第一插槽分组展示（卡片下方列出全部插槽标签）。
+  const order = ['model', 'hook', 'dashboard', 'settings', 'tool', 'main'];
+  const groups = {};
+  for (const p of sorted) {
+    const s = pluginSlots(p)[0] || 'model';
+    (groups[s] = groups[s] || []).push(p);
+  }
+  return order.map((s) => {
+    const arr = groups[s];
+    return arr && arr.length
+      ? `<div class="pl-group"><div class="pl-group-title">${SLOT_LABEL[s] || s}<span class="pl-group-n">${arr.length}</span></div><div class="exit">${arr.map(renderCard).join('')}</div></div>`
+      : '';
+  }).join('');
 }
 
-const KIND_ICON = { channel: 'plug', hook: 'shield', main: 'cpu' };
+function slotTags(p) {
+  return pluginSlots(p).map((s) => `<span class="pl-kind ${s}">${SLOT_LABEL[s] || s}</span>`).join('');
+}
 
 function storeCard(p) {
   storeById[p.plugin_id] = p; // 详情弹层直接读内存数据，不发新请求
@@ -1207,9 +1235,9 @@ function storeCard(p) {
   return `
       <div class="plugin-card">
         <div class="pl-title">
-          <span class="pl-icon" title="${KIND_LABEL[p.kind] || p.kind}">${svgIcon(KIND_ICON[p.kind] || 'cpu', 15)}</span>
+          <span class="pl-icon" title="${pluginSlots(p).map((s) => SLOT_LABEL[s] || s).join('/')}">${svgIcon(SLOT_ICON[pluginSlots(p)[0]] || 'cpu', 15)}</span>
           <span class="pl-name" title="${esc(p.name)}">${esc(p.name)}</span>
-          <span class="pl-kind ${p.kind}">${KIND_LABEL[p.kind] || p.kind}</span>
+          ${slotTags(p)}
           ${p.status && p.status !== 'verified' ? `<span class="tooltip-badge warn">${p.status === 'official' ? '官方' : '未验证'}</span>` : ''}
           ${p.installable === false ? '<span class="tooltip-badge danger">无可安装版本</span>' : ''}
           ${conf ? `<span class="tooltip-badge ${p.conformance.fail ? 'danger' : 'ok'}" title="契约验证：${p.conformance.mode} 模式，通过 ${p.conformance.pass} / 告警 ${p.conformance.warn || 0} / 失败 ${p.conformance.fail || 0}">验证 ${p.conformance.pass}/${p.conformance.pass + (p.conformance.warn || 0) + (p.conformance.fail || 0)}</span>` : ''}</div>
@@ -1230,7 +1258,7 @@ const storeById = {};
 function openPluginDetail(pid) {
   const p = storeById[pid];
   if (!p) { toast('没有该插件的详情数据', 'err'); return; }
-  $$('#pdTitle').textContent = p.name + '（' + (KIND_LABEL[p.kind] || p.kind) + '）';
+  $$('#pdTitle').textContent = p.name + '（' + pluginSlots(p).map((s) => SLOT_LABEL[s] || s).join('/') + '）';
   const rows = [
     ['插件 ID', `<code>${esc(p.plugin_id)}</code>`],
     ['作者', esc(p.author || '—')],
@@ -1299,9 +1327,9 @@ async function loadInstalled() {
   const card = (p) => `
       <div class="plugin-card">
         <div class="pl-title">
-          <span class="pl-icon" title="${KIND_LABEL[p.kind] || p.kind}">${svgIcon(KIND_ICON[p.kind] || 'cpu', 15)}</span>
+          <span class="pl-icon" title="${pluginSlots(p).map((s) => SLOT_LABEL[s] || s).join('/')}">${svgIcon(SLOT_ICON[pluginSlots(p)[0]] || 'cpu', 15)}</span>
           <span class="pl-name" title="${esc(p.name)}">${esc(p.name)}</span>
-          <span class="pl-kind ${p.kind}">${KIND_LABEL[p.kind] || p.kind}</span>
+          ${slotTags(p)}
         </div>
         <div class="pl-meta">${esc(p.plugin_id)} · v${esc(p.version)}</div>
         <div class="pl-actions">
@@ -1416,11 +1444,13 @@ function updateListenRisk(adminSet) {
 }
 
 $$('#btnSettings').addEventListener('click', async () => {
-  const g = await api('/gw/state');
+  const embedded = window.self !== window.top;
+  const g = embedded ? null : await api('/gw/state');
   const s = await api('/core/state');
   const c = await api('/core/config');
   // ① 接口与鉴权（gateway）
-  const li = splitListen(g.listen_config || g.listen || '127.0.0.1:7863');
+  if (g) {
+    const li = splitListen(g.listen_config || g.listen || '127.0.0.1:7863');
   if (['127.0.0.1', '0.0.0.0'].includes(li.host)) { $$('#setHost').value = li.host; $$('#setHostCustom').value = ''; }
   else { $$('#setHost').value = '__custom__'; $$('#setHostCustom').value = li.host; }
   $$('#setHostCustomRow').hidden = $$('#setHost').value !== '__custom__';
@@ -1429,7 +1459,8 @@ $$('#btnSettings').addEventListener('click', async () => {
   $$('#setAdminPass').value = '';
   $$('#setAdminPass').placeholder = g.admin_password_set ? '已设置（留空则不修改）' : '未设置（面板免登录）';
   $$('#setAutostart').checked = !!g.autostart;
-  updateListenRisk(!!g.admin_password_set);
+    updateListenRisk(!!g.admin_password_set);
+  }
   // ② 模型路由
   const def = $$('#setDefaultChannel');
   def.innerHTML = (s.channels || []).map((ch) => `<option value="${ch.channel_id}" ${ch.channel_id === s.default_channel ? 'selected' : ''}>${ch.display_name}</option>`).join('') || '<option value="">（无渠道）</option>';
@@ -1439,12 +1470,12 @@ $$('#btnSettings').addEventListener('click', async () => {
   // ③ 签到与开关
   checkinTimes = (c.checkin_times || []).slice(); renderCheckins();
   $$('#setLoopGuard').checked = !!c.loop_guard;
-  $$('#setBodyLog').checked = !!c.body_log;
   // ④ 备用通道 / ⑤ 降级链 / ⑥ 思考强度 / ⑦ 规则覆盖
   $$('#setProxy').value = c.proxy || '';
+  $$('#setProxyEnabled').checked = !!c.proxy_enabled;
   $$('#setFallback').value = fmtFallback(c.model_fallback || {});
   $$('#setEfforts').value = fmtKV(c.reasoning_efforts || {});
-  loadRulesEditor();
+  await loadRulesEditor();
   $$('#settingsOverlay').classList.remove('hidden');
 });
 
@@ -1500,12 +1531,12 @@ $$('#setHostCustom').addEventListener('input', () => updateListenRisk(false));
 $$('#setAdminPass').addEventListener('input', () => updateListenRisk(false));
 $$('#btnAddCheckin').addEventListener('click', () => {
   const t = $$('#checkinNew').value;
-  if (t && !checkinTimes.includes(t)) { checkinTimes.push(t); checkinTimes.sort(); renderCheckins(); }
+  if (t && !checkinTimes.includes(t)) { checkinTimes.push(t); checkinTimes.sort(); renderCheckins(); saveCoreSetting('checkin_times', checkinTimes.slice()); }
 });
 $$('#checkinList').addEventListener('click', (e) => {
   const i = e.target && e.target.dataset && e.target.dataset.i;
   if (i === undefined) return;
-  checkinTimes.splice(Number(i), 1); renderCheckins();
+  checkinTimes.splice(Number(i), 1); renderCheckins(); saveCoreSetting('checkin_times', checkinTimes.slice());
 });
 $$('#setCancel').addEventListener('click', () => $$('#settingsOverlay').classList.add('hidden'));
 $$('#btnClearAdminPass').addEventListener('click', async () => {
@@ -1516,38 +1547,66 @@ $$('#btnClearAdminPass').addEventListener('click', async () => {
 $$('#btnAdminLogout').addEventListener('click', async () => {
   try { await api('/gw/logout', { method: 'POST' }); location.reload(); } catch (err) { toast(err.message, 'err'); }
 });
-$$('#setSave').addEventListener('click', async () => {
-  let host = $$('#setHost').value;
-  if (host === '__custom__') host = $$('#setHostCustom').value.trim();
-  if (!host) { toast('请填写监听主机', 'err'); return; }
-  const gwBody = { listen: `${host}:${$$('#setPort').value || 7863}`, api_key: $$('#setApiKey').value, autostart: $$('#setAutostart').checked };
-  const ap = $$('#setAdminPass').value;
-  if (ap) gwBody.admin_password = ap; // 空=不修改
-  const coreBody = {
-    default_channel: $$('#setDefaultChannel').value,
-    compat: { max_tokens_cap: Number($$('#setMaxTok').value || 0), model_map: parseKV($$('#setModelMap').value) },
-    checkin_times: checkinTimes,
-    loop_guard: $$('#setLoopGuard').checked,
-    body_log: $$('#setBodyLog').checked,
-    proxy: $$('#setProxy').value.trim(),
-    model_fallback: parseFallback($$('#setFallback').value),
-    reasoning_efforts: parseKV($$('#setEfforts').value),
-  };
+// Serialize partial updates so rapid edits never overwrite a later value.
+let coreSaveQueue = Promise.resolve();
+function saveCoreSetting(key, value) {
+  coreSaveQueue = coreSaveQueue.catch(() => {}).then(async () => {
+    try {
+      await api('/core/config', { method: 'PUT', body: JSON.stringify({ [key]: value }) });
+      toast('设置已保存', 'ok');
+    } catch (err) { toast('保存失败：' + err.message, 'err'); throw err; }
+  });
+  return coreSaveQueue;
+}
+const coreFields = {
+  setDefaultChannel: ['default_channel', el => el.value],
+  setMaxTok: ['compat', el => ({ max_tokens_cap: Number(el.value || 0) })],
+  setModelMap: ['compat', el => ({ model_map: parseKV(el.value) })],
+  setLoopGuard: ['loop_guard', el => el.checked],
+  setProxy: ['proxy', el => el.value.trim()],
+  setProxyEnabled: ['proxy_enabled', el => el.checked],
+  setFallback: ['model_fallback', el => parseFallback(el.value)],
+  setEfforts: ['reasoning_efforts', el => parseKV(el.value)],
+};
+// compat is a nested config object: send both values to avoid replacing its sibling.
+for (const [id, [key, extract]] of Object.entries(coreFields)) {
+  const el = $$('#' + id);
+  el.addEventListener(el.matches('select, input[type=checkbox]') ? 'change' : 'blur', () => {
+    let value = extract(el);
+    if (key === 'compat') value = {
+      max_tokens_cap: Number($$('#setMaxTok').value || 0), model_map: parseKV($$('#setModelMap').value),
+    };
+    saveCoreSetting(key, value);
+  });
+}
+$$('#setRules').addEventListener('blur', async () => {
+  const text = $$('#setRules').value.trim();
+  if (text === rulesUserText.trim()) return;
+  let parsed;
+  try { parsed = text ? JSON.parse(text) : null; }
+  catch (err) { toast('规则段不是合法 JSON：' + err.message, 'err'); return; }
   try {
-    await api('/gw/config', { method: 'PUT', body: JSON.stringify(gwBody) });
-    await api('/core/config', { method: 'PUT', body: JSON.stringify(coreBody) });
-    // ⑦ 规则段：与上面分开提交（它是 config.json 的独立段，失败不应让业务配置回滚）
-    const rulesText = $$('#setRules').value.trim();
-    if (rulesText !== rulesUserText.trim()) {
-      let parsed;
-      try { parsed = rulesText ? JSON.parse(rulesText) : null; }
-      catch (e) { toast('规则段不是合法 JSON：' + e.message, 'err'); return; }
-      await api('/core/config/rules', { method: 'PUT', body: JSON.stringify(parsed) });
-      // Pass A 在 gateway 进程内，需要单独重载
-      await api('/gw/rules/reload', { method: 'POST' });
-    }
+    await api('/core/config/rules', { method: 'PUT', body: JSON.stringify(parsed) });
+    rulesUserText = text;
+    await api('/gw/rules/reload', { method: 'POST' });
+    toast('规则已保存', 'ok');
+  } catch (err) { toast('规则保存失败：' + err.message, 'err'); }
+});
+$$('#setSave').addEventListener('click', async () => {
+  const embedded = window.self !== window.top;
+  let gwBody;
+  if (!embedded) {
+    let host = $$('#setHost').value;
+    if (host === '__custom__') host = $$('#setHostCustom').value.trim();
+    if (!host) { toast('请填写监听主机', 'err'); return; }
+    gwBody = { listen: `${host}:${$$('#setPort').value || 7863}`, api_key: $$('#setApiKey').value, autostart: $$('#setAutostart').checked };
+    const ap = $$('#setAdminPass').value;
+    if (ap) gwBody.admin_password = ap;
+  }
+  try {
+    if (gwBody) await api('/gw/config', { method: 'PUT', body: JSON.stringify(gwBody) });
     $$('#settingsOverlay').classList.add('hidden');
-    toast('设置已保存（监听地址变更需重启生效）', 'ok');
+    toast('接口设置已保存（监听地址变更需重启生效）', 'ok');
     loadTopbar();
   } catch (err) { toast('保存失败：' + err.message, 'err'); }
 });

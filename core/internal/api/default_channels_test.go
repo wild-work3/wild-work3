@@ -19,8 +19,8 @@ func TestChannelPostVirtualAccountOnlyWithoutAuthBegin(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "oauth", Kind: "channel", Capabilities: meta.Capabilities{Control: []string{"auth.begin"}}}})
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "key", Kind: "channel"}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "oauth", MultiChannels: true, Capabilities: meta.Capabilities{Control: []string{"auth.begin"}}}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "key", MultiChannels: true}})
 	s := &Server{Store: st, RT: rt, Pool: pool.New(time.Second, time.Second)}
 	for _, id := range []string{"oauth", "key"} {
 		rec := httptest.NewRecorder()
@@ -50,7 +50,7 @@ func TestDeleteChannelRemovesAllAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "plugin", Kind: "channel"}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "plugin", }})
 	p := pool.New(time.Second, time.Second)
 	for _, uid := range []string{"alice", "bob", "carol"} {
 		p.Upsert(pool.Entry{UID: uid, ChannelID: "ch"})
@@ -78,7 +78,7 @@ func TestUninstalledPluginHiddenFromChannelAndAccountViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "installed", Kind: "channel"}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "installed", }})
 	s := &Server{Store: st, RT: rt, Pool: pool.New(time.Second, time.Second)}
 	for _, path := range []string{"/api/channels", "/api/accounts", "/api/state"} {
 		rec := httptest.NewRecorder()
@@ -91,7 +91,7 @@ func TestUninstalledPluginHiddenFromChannelAndAccountViews(t *testing.T) {
 	if len(got.Channels) != 2 || len(got.Accounts) != 2 {
 		t.Fatalf("uninstall erased data: %+v", got)
 	}
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "removed", Kind: "channel"}})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "removed", }})
 	if len(s.channelsView()) != 2 || len(s.accountsView("")) != 2 {
 		t.Fatal("reinstall did not restore views")
 	}

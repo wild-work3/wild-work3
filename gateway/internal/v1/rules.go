@@ -12,7 +12,6 @@
 package v1
 
 import (
-	"encoding/json"
 	"sync/atomic"
 
 	"wild-work3/main/rules"
@@ -26,42 +25,6 @@ func Rules() *rules.Engine { return activeRules.Load() }
 
 // SetRules 设置规则引擎；传 nil 表示停用 Pass A。
 //
-// 允许热更新：core 侧改了规则后 gateway 重新拉取、重编译引擎再调本函数，在途请求用旧引擎跑完即可。
+// 允许热更新：用户改了 config.json 的 rules 段后 gateway 重新读取、重编译引擎再调本函数，
+// 在途请求用旧引擎跑完即可。
 func SetRules(e *rules.Engine) { activeRules.Store(e) }
-
-// Effective 是 GET /core/config/rules 的响应里 gateway 关心的部分。
-type Effective struct {
-	OK        bool            `json:"ok"`
-	Effective json.RawMessage `json:"effective"` // {"rules":{"<id>":{...}}}
-}
-
-// SetRulesFromEffective 从 core 下发的生效规则 JSON 编译引擎并生效，返回条数。
-//
-// effective 已是「默认 + 用户覆盖」的结果，这里只解析不合并（Merge(nil, …) 等于按 Order 稳定排序）。
-// 失败时保留原引擎并返回 error（调用方决定是记日志还是致命）。
-func SetRulesFromEffective(raw []byte) (int, error) {
-	var env Effective
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return 0, err
-	}
-	if len(env.Effective) == 0 {
-		return 0, errNoEffective
-	}
-	rs, err := rules.ParseRules(env.Effective)
-	if err != nil {
-		return 0, err
-	}
-	e, err := rules.New(rs)
-	if err != nil {
-		return 0, err
-	}
-	SetRules(e)
-	return len(rs), nil
-}
-
-// errNoEffective core 返回体里没有 effective 段（版本不符或 core 未就绪）。
-var errNoEffective = rulesErr("core 未下发 effective 规则表")
-
-type rulesErr string
-
-func (e rulesErr) Error() string { return string(e) }

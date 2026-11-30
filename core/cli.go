@@ -133,6 +133,20 @@ func runChannels(a *application) {
 	fmt.Println(string(b))
 }
 
+// runManifest 聚合所有已安装插件的 manifest：Discover 已 spawn 各插件 manifest 并注册到内存，
+// init() 也已把聚合快照写到 <data>/manifests.json；这里直接读快照打印（无 CLI 专用捷径）。
+func runManifest(a *application) {
+	if err := a.init(); err != nil {
+		fatal("%v", err)
+	}
+	defer a.led.Close()
+	b, err := os.ReadFile(a.rt.ManifestSnapshotPath())
+	if err != nil {
+		fatal("读 manifest 快照失败: %v", err)
+	}
+	fmt.Println(string(b))
+}
+
 // runUsage 打印近 N 天用量汇总（读 stat 记账）。
 func runUsage(a *application, days int) {
 	if err := a.init(); err != nil {

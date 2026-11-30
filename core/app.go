@@ -29,7 +29,7 @@ import (
 	"wild-work3/main/rules"
 )
 
-const coreVersion = "1.0.0"
+const coreVersion = "0.9.0"
 
 // 进程级日志（nil 时静默）。stdout 只允许输出协议消息，日志一律走这里/stderr。
 var (
@@ -77,9 +77,6 @@ func (a *application) init() error {
 	if err != nil {
 		return fmt.Errorf("加载配置失败: %w", err)
 	}
-	// 请求体摘要开关（诊断用，默认关，旧版 stat.SetBodyTrace 同口径）：
-	// 进程级全局生效，面板改配置时由 api 层再同步。
-	stat.SetBodyTrace(st.Get().BodyLog)
 	// 监听地址优先级：命令行 > 配置文件 > 默认值。
 	// 命令行只是本次进程的临时覆盖，**不写回配置**（旧实现会把 --listen 持久化，
 	// 与 gateway 侧语义不一致，且让「临时调试一次」永久改了用户配置）。
@@ -119,7 +116,11 @@ func (a *application) init() error {
 		a.log.Errorf("扫描插件目录失败: %v", err)
 	}
 	for _, pl := range rt.Plugins() {
-		a.log.Infof("已加载插件: %s v%s (%s) exe=%s", pl.Met.ID, pl.Met.Version, pl.Met.Kind, pl.Exe)
+		a.log.Infof("已加载插件: %s v%s slots=%v exe=%s", pl.Met.ID, pl.Met.Version, pl.Met.Slots(), pl.Exe)
+	}
+	// 聚合 manifest 快照落盘（派生缓存，供 /core/tools、gateway 对表；运行时事实仍是内存 Plugin.Met）。
+	if err := rt.WriteManifestSnapshot(); err != nil {
+		a.log.Errorf("写 manifest 快照失败: %v", err)
 	}
 	// 必须先补渠道再启动 syncAccounts，否则首次安装的凭据没有渠道可供扫描。
 	if err := seedDefaultChannels(st, rt); err != nil {
@@ -206,7 +207,7 @@ func seedDefaultChannels(st *config.Store, rt *runtime.Manager) error {
 			}
 		}
 		for _, pl := range rt.Plugins() {
-			if pl.Met.Kind != "channel" {
+			if !pl.Met.HasChannels() {
 				continue
 			}
 			for _, def := range pl.Met.DefaultChannels {
@@ -331,6 +332,31 @@ func (a *application) serveIPC() {
 	ipc.Handle("chat.generate", a.handleIPCGenerate)
 	ipc.Handle("systemone.decide", a.handleIPCAbility("systemone.decide", "systemone"))
 	ipc.Handle("images.generate", a.handleIPCAbility("images.generate", "image"))
+	// 插件工具总线（W3-61 技能注入）：gateway 的 /tools/* 经 IPC 调 core（不绕 HTTP 回环）。
+	ipc.Handle("tools.list", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		b, _ := json.Marshal(a.srv.ToolsList())
+		return b, nil
+	})
+	ipc.Handle("tools.invoke", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
+		var req struct {
+			PluginID string          `json:"plugin_id"`
+			ToolID   string          `json:"tool_id"`
+			Params   json.RawMessage `json:"params"`
+		}
+		if len(p) > 0 {
+			if err := json.Unmarshal(p, &req); err != nil {
+				return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "参数解析失败: %v", err)
+			}
+		}
+		res, err := a.srv.ToolExec(ctx, req.PluginID, req.ToolID, req.Params)
+		if err != nil {
+			if ae, ok := api.AsAbilityErr(err); ok {
+				return nil, jsonl.Errorf(ae.Kind, ae.Scope, "%s", ae.Msg)
+			}
+			return nil, jsonl.Errorf(errkind.Server, errkind.ScopeChannel, "%v", err)
+		}
+		return res, nil
+	})
 	// gateway 内部读 core 运行时状态（默认渠道），走 IPC 而非 HTTP 回环（W3-62 定案 2）。
 	ipc.Handle("state.get", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
 		return mustJSON(map[string]any{"default_channel": a.store.Get().DefaultChannel}), nil
@@ -340,10 +366,10 @@ func (a *application) serveIPC() {
 		return mustJSON(map[string]any{"version": coreVersion}), nil
 	})
 	ipc.Handle("plugins.list", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
-		// 只回 plugin_id → manifest 自报版本（gateway 商店「已安装/版本」对表用）。
-		out := map[string]string{}
+		// 回 plugin_id → {version, slots}（gateway 商店「已安装/版本/插槽」对表用）。
+		out := map[string]map[string]any{}
 		for _, p := range a.rt.Plugins() {
-			out[p.Met.ID] = p.Met.Version
+			out[p.Met.ID] = map[string]any{"version": p.Met.Version, "slots": p.Met.Slots()}
 		}
 		return mustJSON(map[string]any{"plugins": out}), nil
 	})
@@ -406,13 +432,6 @@ func (a *application) handleIPCGenerate(ctx context.Context, raw jsonl.RawMessag
 	rid := cli.RequestID()
 	a.log.Infof("chat.generate rid=%s model=%s stream=%v msgs=%d tools=%d conv=%s", rid, req.Model, req.Stream, len(req.Messages), len(req.Tools), req.ConversationID)
 	a.tr.Req("IPC", "chat.generate", nil, raw)
-	// 请求体构成摘要（诊断用，默认关；旧版 stat.TraceBody 同口径）：
-	// 只记条数/角色分布/体量 Top10 + 每条前 200 字，用来定位「上下文为何膨胀」。
-	// env 用原始 params 字节（就是客户端请求的归一化体，未经任何改写）。
-	if a.led != nil && stat.BodyTraceEnabled() {
-		a.led.TraceBody("", req.Model, raw)
-	}
-
 	var generated strings.Builder
 	res, err := a.router.Execute(ctx, &req, &ipcHandler{ev: ev, fn: func(name string, data json.RawMessage) error {
 		var fields map[string]any

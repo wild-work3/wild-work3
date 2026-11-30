@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-mode="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent 工具</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="hd">
+  <h1>Agent 工具总线</h1>
+  <div class="hd-act">
+    <span id="stat" class="stat">加载中…</span>
+    <button class="btn" id="btnRefresh">刷新</button>
+  </div>
+</header>
+
+<section class="card">
+  <div class="card-hd">
+    <h2>工具开关</h2>
+    <p class="hint">默认全部关闭。开启后 agent 才能通过 <code>POST /tools/&lt;插件&gt;/&lt;工具&gt;</code> 调用。</p>
+  </div>
+  <div id="toolList" class="tools">加载中…</div>
+</section>
+
+<section class="card">
+  <div class="card-hd">
+    <h2>调用汇总</h2>
+    <p class="hint">最近 7 天。只记字节数与摘要，不落参数/结果原文。</p>
+  </div>
+  <div class="kpis" id="kpis"></div>
+  <div id="byTool" class="table"></div>
+</section>
+
+<section class="card">
+  <div class="card-hd">
+    <h2>最近调用</h2>
+    <p class="hint">最新 50 条，失败标红。</p>
+  </div>
+  <div id="recent" class="table"></div>
+</section>
+
+<footer class="ft">loopguard-hook · 工具总线仪表盘（W3-66）</footer>
+<script src="app.js"></script>
+</body>
+</html>

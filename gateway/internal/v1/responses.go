@@ -95,13 +95,26 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		emit("response.created", map[string]any{"response": map[string]any{
 			"id": respID, "object": "response", "created_at": time.Now().Unix(), "model": outModel(), "status": "in_progress",
 		}})
-		emit("response.output_item.added", map[string]any{
-			"output_index": 0, "item": map[string]any{"id": "msg_" + respID, "type": "message", "role": "assistant", "status": "in_progress", "content": []any{}},
-		})
 	}
 
 	acc := &chat.Accumulator{}
 	var usage *chat.Usage
+	toolStarted := map[int]bool{}
+	toolIndex := map[int]int{}
+	nextIndex := 0
+	textIndex := -1
+	textStarted := false
+	startText := func() {
+		if textStarted {
+			return
+		}
+		textStarted = true
+		textIndex = nextIndex
+		nextIndex++
+		emit("response.output_item.added", map[string]any{"output_index": textIndex, "item": map[string]any{
+			"id": "msg_" + respID, "type": "message", "role": "assistant", "status": "in_progress", "content": []any{},
+		}})
+	}
 	_, _, err = h.IPC.ChatStream(r.Context(), req, func(name string, data json.RawMessage) error {
 		var f map[string]any
 		_ = json.Unmarshal(data, &f)
@@ -114,14 +127,40 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		switch name {
 		case "text.delta":
 			ensureStart()
+			startText()
 			emit("response.output_text.delta", map[string]any{
-				"item_id": "msg_" + respID, "output_index": 0, "content_index": 0, "delta": asString(f["content"]),
+				"item_id": "msg_" + respID, "output_index": textIndex, "content_index": 0, "delta": asString(f["content"]),
 			})
 		case "reasoning.delta":
 			ensureStart()
 			emit("response.reasoning_summary_text.delta", map[string]any{
 				"item_id": "rs_" + respID, "output_index": 0, "summary_index": 0, "delta": asString(f["content"]),
 			})
+		case "tool_call.delta":
+			ensureStart()
+			idx, _ := asInt(f["index"])
+			if idx < 0 {
+				idx = 0
+			}
+			id := fmt.Sprintf("fc_%s_%d", respID, idx)
+			if !toolStarted[idx] && idx < len(acc.ToolCalls) {
+				t := acc.ToolCalls[idx]
+				if t.ID != "" && t.Name != "" {
+					toolStarted[idx] = true
+					toolIndex[idx] = nextIndex
+					nextIndex++
+					emit("response.output_item.added", map[string]any{"output_index": toolIndex[idx], "item": map[string]any{
+						"id": id, "type": "function_call", "status": "in_progress", "call_id": t.ID, "name": t.Name, "arguments": "",
+					}})
+					if args := t.ArgumentsBuilder.String(); args != "" {
+						emit("response.function_call_arguments.delta", map[string]any{"item_id": id, "output_index": toolIndex[idx], "delta": args})
+					}
+				}
+			} else if toolStarted[idx] {
+				if frag := asString(f["arguments_fragment"]); frag != "" {
+					emit("response.function_call_arguments.delta", map[string]any{"item_id": id, "output_index": toolIndex[idx], "delta": frag})
+				}
+			}
 		case "usage":
 			var u chat.Usage
 			if json.Unmarshal(data, &u) == nil {
@@ -138,16 +177,29 @@ func (h *Handler) responses(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ensureStart()
-	emit("response.output_text.done", map[string]any{
-		"item_id": "msg_" + respID, "output_index": 0, "content_index": 0, "text": acc.Text.String(),
-	})
-	emit("response.output_item.done", map[string]any{
-		"output_index": 0, "item": map[string]any{
-			"id": "msg_" + respID, "type": "message", "role": "assistant", "status": "completed",
-			"content": []any{map[string]any{"type": "output_text", "text": acc.Text.String()}},
-		},
-	})
-	final := buildResponsesResponse(respID, req.Model, acc, usage)
+	if textStarted {
+		emit("response.output_text.done", map[string]any{
+			"item_id": "msg_" + respID, "output_index": textIndex, "content_index": 0, "text": acc.Text.String(),
+		})
+		emit("response.output_item.done", map[string]any{
+			"output_index": textIndex, "item": map[string]any{
+				"id": "msg_" + respID, "type": "message", "role": "assistant", "status": "completed",
+				"content": []any{map[string]any{"type": "output_text", "text": acc.Text.String()}},
+			},
+		})
+	}
+	for i, t := range acc.ToolCalls {
+		if !toolStarted[i] {
+			continue
+		}
+		id := fmt.Sprintf("fc_%s_%d", respID, i)
+		args := t.ArgumentsBuilder.String()
+		emit("response.function_call_arguments.done", map[string]any{"item_id": id, "output_index": toolIndex[i], "arguments": args})
+		emit("response.output_item.done", map[string]any{"output_index": toolIndex[i], "item": map[string]any{
+			"id": id, "type": "function_call", "status": "completed", "call_id": t.ID, "name": t.Name, "arguments": args,
+		}})
+	}
+	final := buildResponsesResponse(respID, outModel(), acc, usage)
 	emit("response.completed", map[string]any{"response": final})
 }
 

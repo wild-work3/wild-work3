@@ -56,6 +56,9 @@ func (l *Book) creditFile(t time.Time, channel string) string {
 // failFile 某天的失败日志文件（单文件，渠道在行内）。
 func (l *Book) failFile(t time.Time) string { return l.dayFile(fileFail, t, "", ".jsonl") }
 
+// toolFile 某天的工具调用台账（单文件，插件/工具在行内）。
+func (l *Book) toolFile(t time.Time) string { return l.dayFile(fileTool, t, "", ".jsonl") }
+
 // orUnknown 空渠道归一成占位值。
 func orUnknown(ch string) string {
 	if ch == "" {

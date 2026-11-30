@@ -270,6 +270,22 @@ func convertAnthropicMessage(m map[string]any) []any {
 		var parts []any
 		var out []any
 		var tcs []any
+		flush := func() {
+			if len(parts) == 0 && len(tcs) == 0 {
+				return
+			}
+			msg := map[string]any{"role": role}
+			if len(tcs) > 0 {
+				msg["tool_calls"] = tcs
+			}
+			if len(parts) == 1 && parts[0].(map[string]any)["type"] == "text" {
+				msg["content"] = parts[0].(map[string]any)["text"]
+			} else if len(parts) > 0 {
+				msg["content"] = parts
+			}
+			out = append(out, msg)
+			parts, tcs = nil, nil
+		}
 		for _, p := range c {
 			pm, _ := p.(map[string]any)
 			if pm == nil {
@@ -292,6 +308,7 @@ func convertAnthropicMessage(m map[string]any) []any {
 					"function": map[string]any{"name": pm["name"], "arguments": mustJSONStr(pm["input"])},
 				})
 			case "tool_result":
+				flush() // preserve the position of text before and after each result
 				// tool_result → 独立的 role=tool 消息。content 可能是纯文本，也可能是带图片的块
 				// 数组：后者必须走 vision 通道（只取 text 块会丢图，stringify 会把 base64 变
 				// 成超长文本），见 toolContentValue。
@@ -304,21 +321,7 @@ func convertAnthropicMessage(m map[string]any) []any {
 				// 也没有信息增量。早先把它改写成 text 会把思考原文污染上下文。
 			}
 		}
-		if len(tcs) > 0 {
-			msg := map[string]any{"role": "assistant", "tool_calls": tcs}
-			if len(parts) > 0 {
-				msg["content"] = parts
-			}
-			out = append([]any{msg}, out...)
-		} else if len(parts) > 0 {
-			if len(parts) == 1 {
-				if pm, ok := parts[0].(map[string]any); ok && pm["type"] == "text" {
-					out = append([]any{map[string]any{"role": role, "content": pm["text"]}}, out...)
-					return out
-				}
-			}
-			out = append([]any{map[string]any{"role": role, "content": parts}}, out...)
-		}
+		flush()
 		return out
 	}
 	return nil

@@ -197,14 +197,9 @@ func newFakeManager(t *testing.T) *Manager {
 	dataDir := t.TempDir()
 	m := New(t.TempDir(), dataDir)
 	for _, id := range []string{fakeChan, fakeHook} {
-		kind := "channel"
-		if id == fakeHook {
-			kind = "hook"
-		}
 		m.Register(&Plugin{
 			Met: meta.Manifest{
-				ID:   id,
-				Kind: kind,
+				ID: id,
 				// 与真插件一致：无常驻，控制面/会话面都是 call（W3-20/W3-25）
 				Execution: meta.Execution{Control: plugin.ModeCall, Conversation: plugin.ModeCall, MaxWorkers: 4},
 			},
@@ -366,7 +361,6 @@ func registerPrepareHook(t *testing.T, m *Manager) {
 	m.Register(&Plugin{
 		Met: meta.Manifest{
 			ID:           prepareHook,
-			Kind:         "hook",
 			Execution:    meta.Execution{Control: plugin.ModeCall, Conversation: plugin.ModeCall, MaxWorkers: 4},
 			Capabilities: meta.Capabilities{Conversation: []string{"hook.stream", "request.prepare"}},
 		},
@@ -434,7 +428,6 @@ func TestChatStreamPrepareRejectsRequest(t *testing.T) {
 	m.Register(&Plugin{
 		Met: meta.Manifest{
 			ID:           prepareHook,
-			Kind:         "hook",
 			Execution:    meta.Execution{Control: plugin.ModeCall, Conversation: plugin.ModeCall, MaxWorkers: 4},
 			Capabilities: meta.Capabilities{Conversation: []string{"hook.stream", "request.prepare"}},
 		},

@@ -170,6 +170,8 @@ func (p *Pool) Pick(channelID, model string, exclude map[string]bool) *Entry {
 //
 //   - 优先返回该渠道上次选中的账号，直到它冷却/禁用/登录态失效/对该模型模型级冷却，
 //     或已连续成功 DefaultStickyMaxReqs 次（此时主动换号均摊额度）；
+//   - 若其他可用账号的额度今日到期，而粘住的账号并非今日到期，则让位；
+//     两个账号都今日到期时仍保持粘性；
 //   - 否则降级为 Pick 并按新账号重建粘性记录。
 //
 // 粘性解决的是「同一会话的多轮请求命中不同账号 ⇒ 上游会话态/计费口径乱跳」，
@@ -180,6 +182,14 @@ func (p *Pool) PickSticky(channelID, model string, exclude map[string]bool) *Ent
 	t := p.now()
 	if st := p.sticky[channelID]; st != nil && st.uid != "" && st.reqCount < st.maxReqs {
 		if e := p.entries[st.uid]; e != nil && e.ChannelID == channelID && !exclude[e.UID] && p.healthyForModel(e, model, t) {
+			// 今日到期额度优先消耗；但双临期时不因 UID 排序打断会话粘性。
+			if e.ExpireAt != t.Format("2006-01-02") {
+				best := p.pickLocked(channelID, model, exclude, t)
+				if best != nil && best.ExpireAt == t.Format("2006-01-02") {
+					p.sticky[channelID] = &stickyEntry{uid: best.UID, maxReqs: DefaultStickyMaxReqs}
+					return best
+				}
+			}
 			c := *e
 			return &c
 		}

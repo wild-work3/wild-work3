@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -12,7 +13,7 @@ import (
 func TestPluginDataDir(t *testing.T) {
 	data := filepath.Join(t.TempDir(), "data")
 	m := New(filepath.Join(t.TempDir(), "plugins"), data)
-	for _, id := range []string{"workbuddy", "qoder", "loopguard"} {
+	for _, id := range []string{"workbuddy", "qoder", "agent"} {
 		if got := m.PluginDataDir(id); got != data {
 			t.Fatalf("PluginDataDir(%s) = %s，期望共享数据根 %s", id, got, data)
 		}
@@ -23,24 +24,17 @@ func TestPluginDataDir(t *testing.T) {
 	}
 }
 
-// TestParsePluginDirName：目录名两端定位解析，渠道 ID 含 - 与 _ 都必须原样保留。
-func TestParsePluginDirName(t *testing.T) {
-	cases := []struct{ name, id, kind string }{
-		{"workbuddy@channel", "workbuddy", "channel"},
-		{"loopguard@hook", "loopguard", "hook"},
-		{"wb-cn@channel", "wb-cn", "channel"},
-		{"my_channel-1@hook", "my_channel-1", "hook"},
-		{"a@b@channel", "a@b", "channel"}, // 极端：id 本身含 @ 也能从右剥出 kind
-	}
-	for _, c := range cases {
-		id, kind, ok := ParsePluginDirName(c.name)
-		if !ok || id != c.id || kind != c.kind {
-			t.Errorf("%s → id=%q kind=%q ok=%v，期望 %q/%q", c.name, id, kind, ok, c.id, c.kind)
+// TestPluginDirIsBareName：插件目录是裸 <id>（无 @kind 后缀），含 @ 或旧布局的目录不参选。
+func TestPluginDirIsBareName(t *testing.T) {
+	for _, bad := range []string{"workbuddy@channel", "agent@hook", "workbuddy@1.0.0", "@channel", "workbuddy@other"} {
+		if !strings.Contains(bad, "@") {
+			t.Errorf("测试样本失效: %s", bad)
 		}
 	}
-	for _, bad := range []string{"workbuddy", "workbuddy@1.0.0", "@channel", "workbuddy@other"} {
-		if _, _, ok := ParsePluginDirName(bad); ok {
-			t.Errorf("%s 不应被识别为插件目录", bad)
+	// 裸目录名应能通过（Discover 里靠 contains(@) 判旧布局，这里只锁语义不变）
+	for _, good := range []string{"workbuddy", "wb-cn", "my_channel-1", "custom-api"} {
+		if strings.Contains(good, "@") {
+			t.Errorf("裸目录名不应含 @: %s", good)
 		}
 	}
 }

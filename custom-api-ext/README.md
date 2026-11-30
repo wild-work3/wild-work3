@@ -4,7 +4,7 @@
 
 ## 获取与构建
 
-**本插件源码与 gateway、core、loopguard-hook 同属[主项目仓库](https://github.com/wild-work3/wild-work3)的一个 Go module**，不是单独的插件仓。克隆主项目后，在 module 根目录运行：
+**本插件源码与 gateway、core、agent-hook 同属[主项目仓库](https://github.com/wild-work3/wild-work3)的一个 Go module**，不是单独的插件仓。克隆主项目后，在 module 根目录运行：
 
 ```bash
 bash build.sh                          # 构建主仓四个可执行文件，插件产物在 dist/custom-api-ext[.exe]

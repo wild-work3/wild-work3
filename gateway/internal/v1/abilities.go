@@ -13,7 +13,6 @@
 package v1
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -22,6 +21,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"wild-work3/main/protocol/rpc"
 )
 
 const (
@@ -221,10 +222,10 @@ func (h *Handler) imagesFromJSON(w http.ResponseWriter, r *http.Request, req map
 	h.callAbility(w, r, "images", chID, uid, params)
 }
 
-// callAbility 把请求转给 core 管理面端点，并把 core 的错误体原样回给客户端
-// （core 已按 kind 映射好 HTTP 状态与文案，gateway 不重复判）。
+// callAbility 把请求经 stdio IPC 转给 core（W3-62：gateway↔core 内部通信走 IPC，不走 HTTP）。
+// core 已在 IPC 侧映射好 kind/scope，这里把错误统一成 OpenAI 兼容的 {"error":{...}} 形状。
 func (h *Handler) callAbility(w http.ResponseWriter, r *http.Request, name, channelID, uid string, params map[string]any) {
-	if h.CoreBase == "" {
+	if h.IPC == nil {
 		errJSON(w, http.StatusServiceUnavailable, "core 未就绪", "unavailable")
 		return
 	}
@@ -232,75 +233,66 @@ func (h *Handler) callAbility(w http.ResponseWriter, r *http.Request, name, chan
 		// 未指定渠道：交给 core 用默认渠道（与对话链路的默认渠道语义一致）
 		channelID = h.defaultChannel(r.Context())
 	}
-	body, _ := json.Marshal(map[string]any{
-		"channel_id": channelID, "uid": uid, "params": params,
-	})
-	ep := "/api/systemone"
+	method := "systemone.decide"
 	if name == "images" {
-		ep = "/api/images/generate"
+		method = "images.generate"
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), abilityTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.CoreBase+ep, bytes.NewReader(body))
+	res, err := h.IPC.Invoke(ctx, method, map[string]any{
+		"channel_id": channelID, "uid": uid, "params": params,
+	})
 	if err != nil {
-		errJSON(w, http.StatusInternalServerError, err.Error(), "internal")
+		// RPCError 带 kind/scope；/v1/* 是对外 OpenAI 兼容面，统一成 {"error":{message,type,code}}。
+		kind := rpc.KindOf(err)
+		msg := rpc.MessageOf(err)
+		if kind == "" {
+			kind = "upstream_error"
+			msg = "core 调用失败: " + err.Error()
+		}
+		code := abilityStatus(kind)
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(code)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{"message": msg, "type": kind, "code": kind},
+		})
 		return
 	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		errJSON(w, http.StatusBadGateway, "core 调用失败: "+err.Error(), "upstream_error")
-		return
-	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
-	if resp.StatusCode >= 300 {
-		// core 的错误体是 ww3 内部形状 {ok,error,kind,scope}；/v1/* 是对外 OpenAI 兼容面，
-		// 必须统一成 {"error":{message,type,code}}（OpenAI SDK 只认这个），同时保留 kind/scope 供 ww3 客户端。
-		var ce struct {
-			Error string `json:"error"`
-			Kind  string `json:"kind"`
-			Scope string `json:"scope"`
-		}
-		_ = json.Unmarshal(respBody, &ce)
-		if ce.Error != "" {
-			kind := ce.Kind
-			if kind == "" {
-				kind = "upstream_error"
-			}
-			e := map[string]any{"message": ce.Error, "type": kind, "code": kind}
-			if ce.Scope != "" {
-				e["scope"] = ce.Scope
-			}
-			w.Header().Set("Content-Type", "application/json; charset=utf-8")
-			w.WriteHeader(resp.StatusCode)
-			_ = json.NewEncoder(w).Encode(map[string]any{"error": e})
-			return
-		}
-	}
+	// 成功：原样回插件 result
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(resp.StatusCode)
-	_, _ = w.Write(respBody)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(res.Result)
 }
 
-// defaultChannel 取 core 的默认渠道（未配置时返回空串 → core 自己报错）。
+// abilityStatus 把 core 的 errkind 映射为对外 HTTP 状态码（与 core 侧 writeAbilityErr 同口径）。
+func abilityStatus(kind string) int {
+	switch kind {
+	case "not_supported":
+		return http.StatusNotImplemented
+	case "bad_params", "content_blocked", "passthrough", "prompt_too_long", "image_invalid", "model_blocked":
+		return http.StatusBadRequest
+	case "session_dead", "auth":
+		return http.StatusUnauthorized
+	case "soft_rate", "queued":
+		return http.StatusTooManyRequests
+	default:
+		return http.StatusBadGateway
+	}
+}
+
+// defaultChannel 取 core 的默认渠道（走 IPC state.get；core 未就绪返回空串 → core 自己报错）。
 func (h *Handler) defaultChannel(ctx context.Context) string {
-	if h.CoreBase == "" {
+	if h.IPC == nil {
 		return ""
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.CoreBase+"/api/state", nil)
-	if err != nil {
+	res, err := h.IPC.Invoke(ctx, "state.get", nil)
+	if err != nil || len(res.Result) == 0 {
 		return ""
 	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return ""
-	}
-	defer resp.Body.Close()
 	var v struct {
 		DefaultChannel string `json:"default_channel"`
 	}
-	if json.NewDecoder(resp.Body).Decode(&v) != nil {
+	if json.Unmarshal(res.Result, &v) != nil {
 		return ""
 	}
 	return v.DefaultChannel

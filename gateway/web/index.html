@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>wild-work3 管理面板</title>
+<meta name="color-scheme" content="dark light">
+<link rel="icon" type="image/png" href="/shell/favicon.png">
+<!-- 主题预置：在样式表之前应用，避免首屏闪烁 -->
+<script>
+(function () {
+  var el = document.documentElement, t = {};
+  try { t = JSON.parse(localStorage.getItem('ww3.theme') || '{}'); } catch (e) {}
+  var mode = t.mode || 'auto';
+  var dark = mode === 'dark' || (mode === 'auto' && !window.matchMedia('(prefers-color-scheme: light)').matches);
+  el.setAttribute('data-mode', dark ? 'dark' : 'light');
+  el.setAttribute('data-accent', t.accent || 'blue');
+})();
+</script>
+<link rel="stylesheet" href="/shell/shell.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <div class="brand">
+      <img class="logo" src="/shell/logo.png" alt="wild-work3">
+      <div class="brand-text">
+        <div class="title">wild-work3 <span class="ver" id="ver"></span></div>
+        <div class="sub" id="serverLine">本地服务</div>
+      </div>
+    </div>
+    <div class="top-info">
+      <div class="info-cell">
+        <span class="info-label">OpenAI接口</span>
+        <code class="info-value" id="apiAddr"><span class="val"></span></code>
+      </div>
+      <div class="info-cell">
+        <span class="info-label">API-Key</span>
+        <code class="info-value" id="apiKeyDisplay"><span class="val"></span></code>
+      </div>
+    </div>
+    <div class="top-icons">
+      <span class="icon-link" id="btnTheme" title="外观主题">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+      </span>
+      <span class="icon-link" id="btnSettings" title="配置">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </span>
+      <span class="icon-link" id="btnHelp" title="使用说明与风险声明">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
+      </span>
+    </div>
+  </header>
+
+  <section class="panel">
+    <!-- 主面板导航 -->
+    <nav class="main-tabs" id="mainTabs"></nav>
+    <!-- iframe 容器 -->
+    <div class="frame-wrap">
+      <div class="frame-loading" id="frameLoading">
+        <div class="spinner"></div><div class="load-text" id="loadText">正在加载…</div>
+      </div>
+      <iframe id="frame" class="frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" title="面板内容"></iframe>
+      <div class="frame-error" id="frameError" hidden></div>
+    </div>
+  </section>
+
+  <!-- 设置面板（标签 + iframe） -->
+  <div class="overlay hidden" id="settingsOverlay">
+    <div class="overlay-box wide">
+      <h3>设置</h3>
+      <nav class="main-tabs settabs" id="settingsTabs"></nav>
+      <div class="frame-wrap setframe">
+        <div class="frame-loading" id="setLoading"><div class="spinner"></div><div class="load-text">正在加载…</div></div>
+        <iframe id="setFrame" class="frame" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" title="设置内容"></iframe>
+        <div class="frame-error" id="setFrameError" hidden></div>
+      </div>
+      <div class="ov-actions"><button class="btn" id="setClose">关闭</button></div>
+    </div>
+  </div>
+
+  <!-- 外观主题（宿主持有：写 localStorage + 广播给各 iframe，同源页靠 storage 事件自动跟随） -->
+  <div class="overlay hidden" id="themeOverlay">
+    <div class="overlay-box narrow">
+      <h3>外观主题</h3>
+      <div class="ov-body">
+        <div class="ov-note">主题对全部标签页生效（含 core 与 gateway 页面）；选择保存在本机浏览器。</div>
+        <div class="seg" id="themeMode">
+          <button class="seg-btn" data-mode="dark">深色</button>
+          <button class="seg-btn" data-mode="light">浅色</button>
+          <button class="seg-btn" data-mode="auto">跟随系统</button>
+        </div>
+        <div class="ov-note" style="margin-top:14px">强调色</div>
+        <div class="theme-accents" id="themeAccents"></div>
+      </div>
+      <div class="ov-actions"><button class="btn" id="themeClose">关闭</button></div>
+    </div>
+  </div>
+
+  <!-- 帮助 -->
+  <div class="overlay hidden" id="helpOverlay">
+    <div class="overlay-box wide"><h3>使用说明与风险声明</h3><div class="ov-body" id="helpBody"></div>
+      <div class="ov-actions"><button class="btn" id="helpClose">关闭</button></div></div>
+  </div>
+
+  <!-- 管理面板登录 -->
+  <div class="overlay hidden" id="adminLoginOverlay">
+    <div class="overlay-box narrow">
+      <h3>管理面板登录</h3>
+      <div class="ov-body">
+        <div class="ov-note">已启用管理口令，请输入后继续。</div>
+        <label>管理口令<input type="password" id="adminPass" class="ipt" autocomplete="current-password"></label>
+        <div class="ov-tip danger hidden" id="adminErr"></div>
+      </div>
+      <div class="ov-actions"><button class="btn primary" id="adminLoginBtn">登录</button></div>
+    </div>
+  </div>
+
+  <!-- 通用确认 -->
+  <div class="overlay hidden" id="confirmOverlay">
+    <div class="overlay-box narrow">
+      <h3 id="confirmTitle">确认</h3>
+      <div class="ov-body" id="confirmBody"></div>
+      <div class="ov-actions">
+        <button class="btn" id="confirmCancel">取消</button>
+        <button class="btn primary" id="confirmOk">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast-wrap"></div>
+</div>
+<script src="/shell/shell.js"></script>
+</body>
+</html>

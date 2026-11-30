@@ -35,7 +35,6 @@ type ChannelView struct {
 	ChannelID    string   `json:"channel_id"`
 	PluginID     string   `json:"plugin_id"`
 	DisplayName  string   `json:"display_name"`
-	Kind         string   `json:"kind"` // channel | hook
 	Version      string   `json:"version"`
 	Capabilities []string `json:"capabilities"`
 	Color        string   `json:"color"`
@@ -66,11 +65,12 @@ type AccountView struct {
 }
 
 // PluginView 插件视图（商店/已安装共用）。
+// Slots 是插件注册的插槽（model/hook/ui/tool），由能力声明推导，取代旧 channel/hook 分类。
 type PluginView struct {
 	PluginID     string   `json:"plugin_id"`
 	Name         string   `json:"name"`
 	Version      string   `json:"version"`
-	Kind         string   `json:"kind"`
+	Slots        []string `json:"slots,omitempty"`
 	Description  string   `json:"description"`
 	Source       string   `json:"source"`
 	Installed    bool     `json:"installed"`
@@ -131,12 +131,11 @@ func (s *Server) channelsView() []ChannelView {
 		v := ChannelView{
 			ChannelID: ch.ID, PluginID: ch.PluginID, DisplayName: ch.DisplayName,
 			Enabled: ch.Enabled, Models: len(ch.Models), Healthy: true,
-			Color: "#52C41A", Icon: ch.PluginID, Kind: "channel",
+			Color: "#52C41A", Icon: ch.PluginID,
 			Capabilities: []string{},
 		}
 		if p := s.RT.Plugin(ch.PluginID); p != nil {
 			v.Version = p.Met.Version
-			v.Kind = orDefault(p.Met.Kind, "channel")
 			v.Color = orDefault(p.Met.Color, v.Color)
 			v.Icon = orDefault(p.Met.Icon, v.Icon)
 			v.Capabilities = append(append([]string{}, p.Met.Capabilities.Control...), p.Met.Capabilities.Conversation...)
@@ -234,7 +233,7 @@ func (s *Server) pluginViews() []PluginView {
 	for _, p := range s.RT.Plugins() {
 		pv := PluginView{
 			PluginID: p.Met.ID, Name: p.Met.Name, Version: p.Met.Version,
-			Kind: orDefault(p.Met.Kind, "channel"), Description: p.Met.Description,
+			Slots: p.Met.Slots(), Description: p.Met.Description,
 			Source: orDefault(p.Source, "official"), Installed: true, Latest: p.Met.Version,
 			Capabilities: append(append([]string{}, p.Met.Capabilities.Control...), p.Met.Capabilities.Conversation...),
 			Author:       "wild-work3",

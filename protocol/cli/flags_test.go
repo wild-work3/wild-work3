@@ -90,7 +90,7 @@ func TestUsageManualSections(t *testing.T) {
 	}
 }
 
-// TestCallHelpExplainsStdin（W3-57 D3）：call/stdio 的手册必须说明业务参数来自 stdin invoke 帧。
+// TestCallHelpExplainsStdin（W3-57 D3，W3-65 后只剩 call）：`call` 的手册必须说明业务参数来自 stdin invoke 帧。
 func TestCallHelpExplainsStdin(t *testing.T) {
 	app, hp, _ := newManualApp(t)
 	call := app.Cmd("call", "")
@@ -103,6 +103,30 @@ func TestCallHelpExplainsStdin(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("call 手册缺少 %q", want)
 		}
+	}
+}
+
+// TestNoStdioCommand（W3-65）：契约命令表只剩 call/manifest/ping，且顶层手册不再把 stdio 列为契约命令。
+//
+// 防的是「删了实现但帮助里还写着」——那种不一致只能靠读者上当来发现。
+func TestNoStdioCommand(t *testing.T) {
+	want := []string{"call", "manifest", "ping"}
+	if strings.Join(contractCmds, ",") != strings.Join(want, ",") {
+		t.Fatalf("契约命令表应为 %v，实际 %v", want, contractCmds)
+	}
+	app, hp, _ := newManualApp(t)
+	for _, n := range contractCmds {
+		app.Cmd(n, "")
+	}
+	if _, err := app.Parse([]string{"--help"}); err != ErrHelp {
+		t.Fatalf("期望 ErrHelp，得到 %v", err)
+	}
+	out := hp.String()
+	if !strings.Contains(out, "契约命令") || strings.Contains(out, "stdio") {
+		t.Fatalf("顶层手册仍提到 stdio: %s", out)
+	}
+	if doc, _ := cmdDocDefault("stdio"); doc != "" {
+		t.Fatalf("stdio 不应再有内置手册: %q", doc)
 	}
 }
 

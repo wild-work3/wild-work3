@@ -21,15 +21,14 @@ func TestDefaultChannelsDiscoverUninstallReinstall(t *testing.T) {
 	root := t.TempDir()
 	dataDir := filepath.Join(root, "core")
 	pluginsDir := filepath.Join(root, "plugins")
-	installDir := filepath.Join(pluginsDir, "workbuddy@channel")
+	installDir := filepath.Join(pluginsDir, "workbuddy")
 	manifest := meta.Manifest{
-		ID: "workbuddy", Name: "WorkBuddy", Version: "1.0.0", Kind: "channel",
-		DefaultChannels: []meta.DefaultChannel{
+		ID: "workbuddy", Name: "WorkBuddy", Version: "1.0.0", DefaultChannels: []meta.DefaultChannel{
 			{ID: "workbuddy-personal", Name: "Personal", Config: map[string]any{"region": "default"}},
 			{ID: "workbuddy-team", Name: "Team", Config: map[string]any{"region": "team"}},
 		},
 	}
-	// W3-58：安装目录是 `<id>@<kind>/`，元数据不落盘，而是启动时对入口跑一次 `manifest`。
+	// W3-58：安装目录是裸 `plugins/<id>/`，元数据不落盘，而是启动时对入口跑一次 `manifest`。
 	// 夹具是一个只回 manifest 的最小外壳（仅测试用，不碰真实上游）。
 	install := func() {
 		t.Helper()

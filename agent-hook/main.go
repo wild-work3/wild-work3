@@ -1,8 +1,8 @@
-// loopguard-hook：思考链死循环（发癫）拦截器插件。
+// agent-hook：官方拦截器插件（思考链死循环守卫 + 工具总线仪表盘）。
 //
 // 用法（W3-21：命令式 + 双短横线）：
 //
-//	loopguard-hook [call|stdio|hash|guard|ping|manifest] [--switch value]
+//	agent-hook [call|serve|guard|ping|manifest] [--switch value]
 //
 // 缺省命令是 call（core 调用插件的方式）：stdin 读一帧 invoke，写事件与 result，退出。
 //
@@ -17,19 +17,25 @@ import (
 	"os"
 	"strings"
 
-	"wild-work3/main/loopguard-hook/internal/guard"
-	"wild-work3/main/loopguard-hook/internal/hook"
+	"wild-work3/main/agent-hook/internal/guard"
+	"wild-work3/main/agent-hook/internal/hook"
 	"wild-work3/main/protocol/cli"
 	"wild-work3/main/protocol/jsonl"
 )
 
 func main() {
-	app := cli.NewApp("loopguard-hook", "思考链死循环（发癫）拦截器插件", "call")
+	app := cli.NewApp("agent-hook", "Agent 拦截器插件（死循环守卫 + 工具总线仪表盘）", "call")
+	hookManifest := hook.Manifest()
+	app.SetManifestVersion(hookManifest.ID, hookManifest.Version,
+		hookManifest.Protocol.Min, hookManifest.Protocol.Max) // --version 自报身份（W3-57）
 
 	// ---- 协议契约命令（protocol/docs/PLUGIN_CLI.md §2）----
 	pCallData := app.Cmd("call", "一次性：读一帧 invoke，写事件与 result 后退出（core 的调用方式）").Str("data", "", "插件数据目录（缺省 $WW3_DATA，否则可执行文件所在目录）")
-	pStdioData := app.Cmd("stdio", "常连：在 stdin/stdout 上跑 JSONL RPC 循环直到 EOF").Str("data", "", "插件数据目录")
 	pManifestOut := app.Cmd("manifest", "输出 manifest.json（打包插件目录用）").Str("out", "", "写入文件（缺省打印到 stdout）")
+	// serve：UI slot 的实现（W3-61）。声明了 manifest.ui 就必须实现它，否则 gateway 拉不起页面。
+	cServe := app.Cmd("serve", "启动插件仪表盘（回环 HTTP，供 gateway 反代 /ext/<id>/*）")
+	pServeListen := cServe.Str("listen", "127.0.0.1:0", "监听地址（只允许 127.0.0.1，端口 0 = 动态分配）")
+	pServeData := cServe.Str("data", "", "插件数据目录（缺省 $WW3_DATA，否则可执行文件所在目录）")
 
 	// ---- 插件自定义便利命令 ----
 	pPingData := app.Cmd("ping", "控制面自检（每个方法起一个一次性子进程，与 core 调用方式一致）").Str("data", "", "插件数据目录")
@@ -54,18 +60,18 @@ func main() {
 	switch cmd.CmdName() {
 	case "call":
 		dataDir = cli.ResolveData(*pCallData)
-	case "stdio":
-		dataDir = cli.ResolveData(*pStdioData)
+	case "serve":
+		dataDir = cli.ResolveData(*pServeData)
 	case "ping":
 		dataDir = cli.ResolveData(*pPingData)
 	}
 	_ = dataDir
 
 	switch cmd.CmdName() {
-	case "call", "stdio":
-		// call 形态也要初始化日志（core 联调常常强杀进程，日志必须落盘取证）。
+	case "call":
+		// 唯一协议形态（W3-65：stdio 已删除）；日志必须落盘取证（core 联调常强杀进程）。
 		d := hook.New()
-		if err := serve(d, cmd.CmdName(), dataDir); err != nil {
+		if err := serve(d, dataDir); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
 			os.Exit(1)
 		}
@@ -79,6 +85,11 @@ func main() {
 			return
 		}
 		fmt.Println(string(b))
+	case "serve":
+		if err := runServe(*pServeListen, dataDir); err != nil {
+			fmt.Fprintf(os.Stderr, "serve 退出: %v\n", err)
+			os.Exit(1)
+		}
 	case "ping":
 		runPing(dataDir)
 	case "guard":
@@ -90,20 +101,21 @@ func main() {
 }
 
 // serve 按运行形态跑协议本体。
-func serve(d *hook.Daemon, mode, dataDir string) error {
+func serve(d *hook.Daemon, dataDir string) error {
 	_ = dataDir
 	log := newLogger(dataDir)
 	defer log.Close()
+	hook.Log = log
 	r := d.Registry()
-	if mode == "call" {
-		return r.ServeOnce(context.Background(), os.Stdin, os.Stdout)
-	}
-	return r.ServeStdio(context.Background(), os.Stdin, os.Stdout)
+	// W3-59：请求/响应落盘（--trace / WW3_TRACE 时生效）。
+	r.SetTrace(cli.Trace(dataDir, "agent"))
+	// 双向流（hook.stream）不需要常连：ServeOnce 对 duplex 方法自带读循环（W3-25/W3-49）。
+	return r.ServeOnce(context.Background(), os.Stdin, os.Stdout)
 }
 
-// newLogger 日志落 <data>/logs/loopguard.log 并同步 stderr（stdout 永远只走协议）。
+// newLogger 日志落 <data>/logs/agent.log 并同步 stderr（stdout 永远只走协议）。
 func newLogger(dataDir string) *cli.Logger {
-	lg, err := cli.NewLogger("loopguard", cli.LogPath(dataDir, "loopguard"))
+	lg, err := cli.NewLogger("agent", cli.LogPath(dataDir, "agent"))
 	if err != nil {
 		return &cli.Logger{}
 	}
@@ -119,7 +131,8 @@ func runPing(dataDir string) {
 	}
 	log := newLogger(dataDir)
 	defer log.Close()
-	p, err := cli.Spawn("loopguard", self, []string{"call", "--data", dataDir}, log)
+	hook.Log = log
+	p, err := cli.Spawn("agent", self, []string{"call", "--data", dataDir}, log)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "启动子进程失败: %v\n", err)
 		os.Exit(1)
