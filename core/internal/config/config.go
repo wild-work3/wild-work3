@@ -31,6 +31,35 @@ type ChannelConfig struct {
 	PluginVersion string `json:"plugin_version,omitempty"`
 }
 
+// EffectiveConfig 返回「下发给插件的配置」= 渠道配置 + core 级代理注入（W3-73）。
+//
+// 为什么必须在 core 注入而不是让插件自己找：插件的 `--data` 是共享数据根，它看不到 core 段的
+// proxy；而 `core.proxy` 在此前是个死字段（零消费点），用户配了等于没配。
+// 语义（用户定案）：
+//   - 仅当 proxyEnabled && proxy != "" 才注入；
+//   - 渠道自己显式配了 proxy 时以渠道为准（空串视为未设置）；
+//   - 是否用、怎么用由插件决定，core 只负责「把值送到」，不判断插件支不支持。
+func (ch *ChannelConfig) EffectiveConfig(proxy string, proxyEnabled bool) map[string]any {
+	n := len(ch.Config)
+	inject := proxyEnabled && proxy != ""
+	// 渠道已显式配置代理时不覆盖，且无需拷贝
+	if s, _ := ch.Config["proxy"].(string); inject && s != "" {
+		inject = false
+	}
+	if !inject {
+		if n == 0 {
+			return map[string]any{}
+		}
+		return ch.Config
+	}
+	out := make(map[string]any, n+1)
+	for k, v := range ch.Config {
+		out[k] = v
+	}
+	out["proxy"] = proxy
+	return out
+}
+
 // Account 账号（API Key 渠道：一个渠道配置即一个账号；OAuth 渠道由插件上报）。
 type Account struct {
 	// UID 是 core 内部账号主键（<插件侧 uid>@<渠道ID>）：同一自然人可能同时登录两个渠道实例，

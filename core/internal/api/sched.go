@@ -46,7 +46,7 @@ func (s *Server) RefreshAccounts(ctx context.Context) (ok, failed int) {
 		}
 		jobs = append(jobs, job{
 			Job: runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "accounts.refresh",
-				Params: map[string]any{"uid": orDefault(ac.RemoteUID, ac.UID), "config": ch.Config}},
+				Params: map[string]any{"uid": orDefault(ac.RemoteUID, ac.UID), "config": s.chCfg(ch)}},
 			acctUID: ac.UID,
 		})
 	}
@@ -99,7 +99,7 @@ func (s *Server) Checkin(ctx context.Context) (ok, failed int) {
 		}
 		chans = append(chans, *ch)
 		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "accounts.checkin",
-			Params: map[string]any{"config": ch.Config}})
+			Params: map[string]any{"config": s.chCfg(ch)}})
 	}
 	if len(jobs) == 0 {
 		return 0, 0
@@ -137,7 +137,7 @@ func (s *Server) RefreshCredits(ctx context.Context) (ok, failed int) {
 		}
 		targets = append(targets, *ac)
 		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "accounts.resource_detail",
-			Params: map[string]any{"uid": orDefault(ac.RemoteUID, ac.UID), "config": ch.Config}})
+			Params: map[string]any{"uid": orDefault(ac.RemoteUID, ac.UID), "config": s.chCfg(ch)}})
 	}
 	if len(jobs) == 0 {
 		return 0, 0

@@ -166,7 +166,7 @@ func (s *Server) fetchModelInfos(ctx context.Context, ch *config.ChannelConfig) 
 	if s.RT == nil || ch == nil {
 		return nil
 	}
-	res, err := s.RT.Call(ctx, ch.PluginID, "models.list", map[string]any{"config": ch.Config})
+	res, err := s.RT.Call(ctx, ch.PluginID, "models.list", map[string]any{"config": s.chCfg(ch)})
 	if err != nil {
 		Logf("拉取渠道 %s 模型明细失败（档位将显示为未声明）: %v", ch.ID, err)
 		return nil

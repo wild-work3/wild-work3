@@ -236,7 +236,41 @@ func (m *Manager) Discover() error {
 		}
 		m.Register(&Plugin{Met: r.man, Exe: c.cmd.Exe, Args: c.cmd.Args, Dir: c.dir, Source: "official"})
 	}
+	// 预热 config.schema 缓存（W3-76）。
+	//
+	// 面板的 /core/state 与 /core/plugins 都要给每个插件附 config.schema（「添加渠道」向导用），
+	// 而 CachedCall 只在**成功**后才写缓存：冷启动首访就是「串行 spawn 19 个进程」
+	// （实测 443ms，Windows 每次 CreateProcess≈21ms）。放在这里做，是因为发现阶段本来就
+	// 已经在 spawn 进程，再加一轮不改变启动量级，却能把面板首屏从 400ms+ 降到毫秒级。
+	//
+	// 仍然传 ctx 超时：某个插件卡住只让它的 schema 缺省（前端退化为「无字段」），
+	// 绝不阻塞 core 就绪——面板可用性优先于表单完整度。
+	m.prewarmSchemas()
 	return nil
+}
+
+// prewarmSchemas 并发预热各插件的 config.schema 缓存（有界并发，避免进程风暴）。
+func (m *Manager) prewarmSchemas() {
+	plugins := m.Plugins()
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, DiscoverMaxConcurrent)
+	for _, p := range plugins {
+		if !p.Met.Capabilities.HasControl("config.schema") {
+			continue // 未声明就不问，省一次进程
+		}
+		wg.Add(1)
+		go func(id string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if _, err := m.CachedCall(ctx, id, "config.schema", nil); err != nil {
+				m.logf("%s: 预热 config.schema 失败: %v", id, err)
+			}
+		}(p.Met.ID)
+	}
+	wg.Wait()
 }
 
 // looksLegacyPluginDir 判断目录是否旧布局（<id>/<ver>/ 多版本结构）残留。

@@ -162,7 +162,7 @@ func (a *application) init() error {
 		tctx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		defer cancel()
 		_, err := rt.Call(tctx, ch.PluginID, "accounts.refresh",
-			map[string]any{"uid": uid, "config": ch.Config})
+			map[string]any{"uid": uid, "config": ch.EffectiveConfig(st.Get().Proxy, st.Get().ProxyEnabled)})
 		if err != nil {
 			a.log.Infof("401 自愈刷新失败 channel=%s uid=%s: %v", channelID, acctUID, err)
 			return false
@@ -172,6 +172,9 @@ func (a *application) init() error {
 	a.store, a.led, a.pool, a.rt, a.router = st, led, p, rt, router
 	a.srv = &api.Server{Store: st, Pool: p, RT: rt, Stat: led, Router: router,
 		Ver: map[string]string{"core": coreVersion, "ipc": "1"}, Log: a.log, DataDir: a.dataDir}
+	// W3-73：管理面事件（发起登录/登录成功/账号清理等）必须同时落 core.log，
+	// 否则现场只能看到「账号没保存」而查不到原因。
+	api.SetLogSink(a.log)
 	return nil
 }
 
@@ -246,6 +249,9 @@ func (a *application) runServe() {
 	defer a.led.Close()
 	a.syncAccounts()
 	a.startScheduler()
+	// 启动即背景暖一遍「运行统计」的多插件聚合（W3-77）。
+	// 用户定案：core 常驻，高频聚合数据不能纯 lazy——否则第一次点运行统计要等 300ms 且每次刷新重跑。
+	a.srv.ScheduleStatsWarm(1, 7)
 
 	httpSrv := &http.Server{Addr: a.listenAddr(), Handler: a.srv.Handler()}
 	go func() {
@@ -283,6 +289,7 @@ func (a *application) runStdioOnly() {
 	// 注意：不在启动时补刷新模型清单（W3-42：构建/预置不打真实上游，models 刷新留给运行期 UI）；
 	// 费率页打开时对空渠道懒刷新（web/app.js loadFees）。
 	a.startScheduler()
+	a.srv.ScheduleStatsWarm(1, 7) // 与 serve 一致：聚合数据不纯 lazy（W3-77）
 	a.serveIPC()
 	a.stopPlugins()
 }

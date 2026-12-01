@@ -72,18 +72,28 @@
 
     <!-- ===== Tab: 账号管理 ===== -->
     <div class="mtab-body" id="mtabAccounts">
+      <!-- 顶部操作行只留「渠道添加按钮」（占满整行宽度的 6 列网格，行数随渠道数自然增长）。
+           账号页级动作（刷新积分 / 全部签到 / 显示异常账号）与视图切换另起一条功能按钮条，
+           与下方汇总条同宽并排，避免「添加账号」与「账号页级动作」混在一处（新 UI 上下布局）。 -->
       <div class="panel-head account-actions">
-        <div class="pa-group pa-left">
-          <button class="btn primary" id="btnRefreshAll">刷新积分</button>
-          <button class="btn" id="btnCheckinAll">全部签到</button>
-          <label class="chk" title="默认隐藏「异常账号」：冷却中 / 已停用 / 额度耗尽的账号。勾选后一并显示，便于排查为什么积分明明有却报错">
-            <input type="checkbox" id="acctShowNa" /> 显示异常账号
-          </label>
-        </div>
-        <div class="pa-spacer"></div>
         <div class="pa-right" id="accountAddButtons" aria-label="添加渠道账号"></div>
       </div>
+      <!-- 功能按钮条：左＝页级批量动作，右＝卡片/列表视图切换（偏好存 localStorage，默认卡片） -->
+      <div class="fn-bar" id="acctFnBar">
+        <button class="btn primary" id="btnRefreshAll">刷新积分</button>
+        <button class="btn" id="btnCheckinAll">全部签到</button>
+        <label class="chk" title="默认隐藏「异常账号」：冷却中 / 已停用 / 额度耗尽的账号。勾选后一并显示，便于排查为什么积分明明有却报错">
+          <input type="checkbox" id="acctShowNa" /> 显示异常账号
+        </label>
+        <div class="fn-spacer"></div>
+        <div class="seg" id="acctViewSeg" title="切换账号视图：卡片（浏览，默认）/ 列表（一行一个账号，按渠道排序）">
+          <button class="seg-btn active" data-view="card">卡片</button>
+          <button class="seg-btn" data-view="list">列表</button>
+        </div>
+      </div>
       <div id="creditSummary" class="credit-summary hidden"></div>
+      <!-- 账号区：两种视图（卡片网格 / 列表）在同一容器内互斥渲染，由 app.js 切 .list-mode。
+           两种视图都**不做渠道分组**：行/卡片按渠道排序后混排在一起（旧版最终形态）。 -->
       <div id="acctList" class="acct-grid"></div>
       <div id="acctEmpty" class="empty hidden">还没有账号，点击上方渠道按钮添加</div>
     </div>

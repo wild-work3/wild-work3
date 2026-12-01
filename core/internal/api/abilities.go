@@ -89,7 +89,7 @@ func (s *Server) abilityExec(ctx context.Context, method, virtualModel, channelI
 			msg: fmt.Sprintf("渠道 %s 不支持 %s", ch.DisplayName, abilityName(method))}
 	}
 	// 账号 UID：入参给的即插件侧 RemoteUID（W3-19：只有 core 内部主键才掺渠道 ID）。
-	callParams := map[string]any{"config": ch.Config}
+	callParams := map[string]any{"config": s.chCfg(ch)}
 	if uid != "" {
 		callParams["uid"] = uid
 	}

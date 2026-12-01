@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"wild-work3/main/core/internal/config"
@@ -736,6 +737,26 @@ func (s *Server) channelStatsView(days int) map[string]any {
 	if days <= 0 {
 		days = 7
 	}
+	// 先读缓存（W3-77）。`stats.get` 是**多插件聚合**（一次 spawn 20 个进程，
+	// 实测串行 839ms、并发 ~300ms），而且每次刷新都要重跑。用户定案：core 常驻，
+	// 这种高频多插件聚合不能纯 lazy——启动即暖机（ScheduleStatsWarm），之后 TTL 内直接命中。
+	if v, ok := s.cachedChannelStats(days); ok {
+		return v
+	}
+	// 过期/缺失：立即返回上一份旧值（有的话）并触发后台刷新，不让面板干等。
+	s.scheduleBGStatsRefresh(days)
+	if v, ok := s.staleChannelStats(days); ok {
+		return v
+	}
+	return s.buildChannelStats(days)
+}
+
+// buildChannelStats 真正去 spawn 全部插件做一次聚合（贵，只应由缓存层调用）。
+func (s *Server) buildChannelStats(days int) map[string]any {
+	if days <= 0 {
+		days = 7
+	}
+	atomic.AddInt64(&statsBuildCount, 1) // 测试用探针：入口走缓存时这个计数不应增长
 	type row struct {
 		Channel string `json:"channel"`
 		Name    string `json:"name"`

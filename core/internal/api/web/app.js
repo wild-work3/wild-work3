@@ -369,18 +369,42 @@ function renderAccounts() {
       ? `已隐藏 ${hidden} 个异常账号（勾选「显示异常账号」查看）`
       : (acctFilter ? '该渠道暂无可显示账号' : '还没有账号，点击上方渠道按钮添加');
     list.innerHTML = '';
+    list.classList.remove('list-mode');
     return;
   }
   $$('#acctEmpty').classList.add('hidden');
-  const visByCh = {};
-  vis.forEach((a) => (visByCh[a.channel] = visByCh[a.channel] || []).push(a));
-  list.innerHTML = Object.entries(visByCh)
-    .sort((a, b) => chOrder(a[0], b[0]))
-    .map(([ch, accts]) => `<div class="ch-group"><b>${esc(chName(ch))}</b><span>${accts.length} 个账号</span></div>` +
-      accts.map(accountCard).join('')).join('');
+  const ordered = accountList(vis);          // 按渠道排序后混排（卡片与列表共用同一份顺序）
+  const listMode = acctView === 'list';
+  list.classList.toggle('list-mode', listMode);
+  list.innerHTML = listMode ? accountTableHtml(ordered) : ordered.map(accountCard).join('');
 }
 // acctFilter 账号筛选状态（旧版同名）：null = 全部；否则为渠道 ID。汇总条 chip 点击筛选。
 let acctFilter = null;
+
+// acctView 账号页视图模式："card"（默认，两列卡片网格）| "list"（单表，一行一个账号）。
+// 偏好只存 localStorage（与 showNa 同款「直读写 + 失败静默」），非法值一律回退卡片。
+const ACCT_VIEW_KEY = 'ww3.acct-view';
+let acctView = localStorage.getItem(ACCT_VIEW_KEY) === 'list' ? 'list' : 'card';
+function syncAcctViewSeg() {
+  $$all('#acctViewSeg .seg-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === acctView));
+}
+function setAcctView(v) {
+  acctView = v === 'list' ? 'list' : 'card';
+  localStorage.setItem(ACCT_VIEW_KEY, acctView);
+  syncAcctViewSeg();
+  renderAccounts();
+}
+$$('#acctViewSeg').addEventListener('click', (e) => {
+  const b = e.target.closest('.seg-btn');
+  if (b) setAcctView(b.dataset.view);
+});
+
+// accountList 可见账号按渠道**排序后混排**（不分组）：渠道序 chOrder（显示名字节序、自定义垫底），
+// 同渠道内保持后端下发原序。卡片与列表两种视图共用这一份顺序，避免两处各排一遍。
+function accountList(vis) {
+  const chs = Array.from(new Set(vis.map((a) => a.channel))).sort(chOrder);
+  return chs.flatMap((ch) => vis.filter((a) => a.channel === ch));
+}
 $$('#creditSummary').addEventListener('click', (e) => {
   const chip = e.target.closest('.cs-chip.clickable');
   if (!chip) return;
@@ -389,36 +413,75 @@ $$('#creditSummary').addEventListener('click', (e) => {
   renderAccounts();
 });
 
-function accountCard(a) {
+// chBadge 渠道徽标（列表视图平台列专用）：徽标自带渠道名，格内不再重复显示名。
+// 底色与头像/按钮/汇总条同源 chColor()，保证「同一渠道同一色」只有一处推导。
+function chBadge(id) {
+  return `<span class="tooltip-badge ch-badge" style="background:${chColor(id)};border-color:${chColor(id)};color:#fff">${esc(chName(id))}</span>`;
+}
+
+// accountParts 单个账号在**两种视图下共用**的展示片段（名称 / 状态徽标 / 操作按钮）。
+// 卡片与列表行必须都消费它：两处各推导一遍徽标/按钮，必然出现「卡片有的列表里悄悄丢了」这类漂移。
+function accountParts(a) {
   const badges = [];
   if (a.stale) badges.push('<span class="tooltip-badge warn" title="登录态待刷新（待刷新账号余额不当真）">待刷新</span>');
   if (a.cooling) badges.push(`<span class="tooltip-badge danger" title="冷却中：选号会跳过该账号">冷却至 ${a.until || ''}</span>`);
   if (a.disabled) badges.push('<span class="tooltip-badge" title="已停用：选号会跳过">已停用</span>');
-  if (a.expiring > 0) badges.push(`<span class="tooltip-badge">将到期</span>`);
-  const expiring = a.expiring > 0 ? ` <span class="credit-expiring">(临期${a.unit === 'token' ? fmt.int(a.expiring) : fmt.num(a.expiring)})</span>` : '';
+  if (a.expiring > 0) badges.push('<span class="tooltip-badge">将到期</span>');
   // 图标操作（旧版 icon-op 同构）：刷新 ↻ / 签到 ✓ / 停用 ⏸（启用 ▶）/ 删除 ✕；
   // 明细不再单独按钮：点积分数字看额度明细（旧版点余额看明细同交互）。
-  const ops = `
-      <span class="acct-ops">
+  const ops = `<span class="acct-ops">
         <span class="icon-op" title="刷新积分" data-acc="${esc(a.uid)}" data-act="refresh">↻</span>
         <span class="icon-op" title="签到" data-acc="${esc(a.uid)}" data-act="checkin">✓</span>
         <span class="icon-op ${a.disabled ? '' : 'warn'}" title="${a.disabled ? '启用' : '停用'}" data-acc="${esc(a.uid)}" data-act="disable">${a.disabled ? '▶' : '⏸'}</span>
         <span class="icon-op danger" title="删除账号（凭据文件与统计保留）" data-acc="${esc(a.uid)}" data-act="remove">✕</span>
       </span>`;
+  const nameHtml = `<span class="nick" title="点击修改显示名" data-rename="${esc(a.uid)}" data-name="${(a.nickname || '').replace(/"/g, '&quot;')}">${esc(a.nickname || '')}</span>`;
+  return { ops, nameHtml, tags: badges.join(''), disabled: Boolean(a.disabled), cooling: Boolean(a.cooling) };
+}
+
+function accountCard(a) {
+  const p = accountParts(a);
+  const expiring = a.expiring > 0 ? ` <span class="credit-expiring">(临期${a.unit === 'token' ? fmt.int(a.expiring) : fmt.num(a.expiring)})</span>` : '';
   return `
-    <div class="acct-card${a.disabled ? ' disabled' : ''}${a.cooling ? ' cooling' : ''}">
+    <div class="acct-card${p.disabled ? ' disabled' : ''}${p.cooling ? ' cooling' : ''}">
       <div class="acct-head">${avatar(a.channel, a.nickname)}
-        <span class="nick" title="点击修改显示名" data-rename="${esc(a.uid)}" data-name="${(a.nickname || '').replace(/"/g, '&quot;')}">${esc(a.nickname || '')}</span>
+        ${p.nameHtml}
         <span class="tooltip-badge">${esc(a.channel)}</span>
-        ${ops}
+        ${p.ops}
       </div>
       <div class="credits clickable" data-acc="${esc(a.uid)}" data-act="detail" title="点击查看额度明细">${creditText(a)}${expiring}</div>
       <div class="acct-sub">
         <span>到期额度 ${a.expiring > 0 ? fmt.num(a.expiring) + (a.unit === 'token' ? ' tokens' : ' 积分') : '—'}</span>
-        ${badges.join('')}
+        ${p.tags}
       </div>
     </div>`;
 }
+
+// accountRow 列表视图单行（五列：平台 / 账号 / 积分 / 状态 / 操作）。
+// 行本身不可点（行内已有停用/删除等破坏性动作），只有积分单元格与昵称各自可点。
+function accountRow(a) {
+  const p = accountParts(a);
+  const expiring = a.expiring > 0 ? ` <span class="credit-expiring">(临期${a.unit === 'token' ? fmt.int(a.expiring) : fmt.num(a.expiring)})</span>` : '';
+  return `
+      <tr class="acct-row${p.disabled ? ' disabled-row' : ''}${p.cooling ? ' cooling-row' : ''}">
+        <td class="cell-platform">${chBadge(a.channel)}</td>
+        <td class="cell-acct">${p.nameHtml}<div class="cell-uid">UID: ${esc(shortUid(a.uid))}</div></td>
+        <td class="num cell-credits acct-credits clickable" data-acc="${esc(a.uid)}" data-act="detail" title="点击查看额度明细" role="button" tabindex="0">${creditText(a)}${expiring}</td>
+        <td class="cell-tags">${p.tags}</td>
+        <td class="cell-ops">${p.ops}</td>
+      </tr>`;
+}
+
+// accountTableHtml 列表视图整表（**单表**，唯一一处表头）：
+// 表体按渠道排序后混排（不分组、无分组行、无渠道小计——渠道合计只住上方汇总条）。
+// 窄屏由 .tbl-scroll 横向滚动展示全部五列，不裁列、不降级回卡片。
+function accountTableHtml(rows) {
+  return `<div class="tbl-scroll"><table class="acct-table"><thead><tr>`
+    + `<th class="col-platform">平台</th><th class="col-acct">账号</th><th class="num col-credits">积分</th>`
+    + `<th class="col-status">状态</th><th class="col-ops">操作</th></tr></thead>`
+    + `<tbody>${rows.map(accountRow).join('')}</tbody></table></div>`;
+}
+
 async function loadAccounts() {
   accounts = await api('/core/state').then((s) => s.accounts);
   await loadChannelButtons();
@@ -1445,9 +1508,14 @@ function updateListenRisk(adminSet) {
 
 $$('#btnSettings').addEventListener('click', async () => {
   const embedded = window.self !== window.top;
-  const g = embedded ? null : await api('/gw/state');
-  const s = await api('/core/state');
-  const c = await api('/core/config');
+  // 设置页只需要渠道清单（填默认渠道下拉）与 core 配置。
+  // 之前打 /core/state：它会连带返回 accounts + plugins + 每个插件的 config.schema，
+  // 而后两项对设置页毫无用处，却是整份响应里最贵的部分（W3-76）。
+  const [g, chans, c] = await Promise.all([
+    embedded ? null : api('/gw/state'),
+    api('/core/channels'),
+    api('/core/config'),
+  ]);
   // ① 接口与鉴权（gateway）
   if (g) {
     const li = splitListen(g.listen_config || g.listen || '127.0.0.1:7863');
@@ -1463,7 +1531,7 @@ $$('#btnSettings').addEventListener('click', async () => {
   }
   // ② 模型路由
   const def = $$('#setDefaultChannel');
-  def.innerHTML = (s.channels || []).map((ch) => `<option value="${ch.channel_id}" ${ch.channel_id === s.default_channel ? 'selected' : ''}>${ch.display_name}</option>`).join('') || '<option value="">（无渠道）</option>';
+  def.innerHTML = (chans || []).map((ch) => `<option value="${ch.channel_id}" ${ch.channel_id === c.default_channel ? 'selected' : ''}>${ch.display_name}</option>`).join('') || '<option value="">（无渠道）</option>'; // default_channel 来自 /core/config（/core/channels 是裸数组，不带它）
   $$('#setMaxTok').value = (c.compat && c.compat.max_tokens_cap) || 0;
   $$('#setModelMap').value = fmtKV((c.compat && c.compat.model_map) || {});
   $$('#mapSummary').textContent = Object.keys((c.compat && c.compat.model_map) || {}).length ? `已配置 ${Object.keys(c.compat.model_map).length} 条映射` : '未配置映射（客户端可直接用 渠道ID/模型名）';
@@ -1693,11 +1761,15 @@ async function openLoginWizard(channelId) {
   renderLoginMethods(res);
 }
 
-// renderLoginMethods 渲染方式选择 + 该方式的表单（Fields 是 JSON Schema 子集，复用 schemaForm）
+// renderLoginMethods 渲染方式选择。
+//
+// 字段输入框**不在这里渲染**：renderLoginFlow 会按 auth.begin 返回的 fields 渲染。
+// （W3-75 修的真 bug：这里曾经也渲染一个 `<div id="lf">`，与 renderLoginFlow 的那个
+// 同 id ⇒ 页面上出现两组相同的输入框，而 collectForm('lf') 只取**第一个**（空的那个），
+// 导致用户填完点提交时送上去的是空值，表现为「输入了却没生效」。）
 function renderLoginMethods(res) {
   const ms = lc.methods;
   const sel = lc.method;
-  const formHtml = sel && sel.fields ? schemaForm({ properties: sel.fields }, {}, 'lf_') : '';
   $$('#loBody').innerHTML = `
     ${res.note ? `<div class="ov-note">${res.note}</div>` : ''}
     ${ms.length > 1 ? `<div class="exit" id="lmGrid">${ms.map((m) => `
@@ -1706,7 +1778,6 @@ function renderLoginMethods(res) {
         <div class="pl-desc">${m.description || ''}</div>
         <div class="pl-caps">${m.type}${m.region ? ' · ' + m.region : ''}</div>
       </div>`).join('')}</div>` : `<div class="ov-note">方式：<b>${sel.label || sel.id}</b>（${sel.type}）${sel.description ? ' — ' + sel.description : ''}</div>`}
-    <div id="lf">${formHtml}</div>
     <div id="loStatus" class="ov-tip"></div>
     <div id="loActions"></div>`;
   const grid = $$('#lmGrid');
@@ -1714,26 +1785,31 @@ function renderLoginMethods(res) {
     lc.method = ms.find((m) => m.id === c.dataset.mid);
     renderLoginMethods(res);
   }));
+  // 无需登录的方式（type=none）直接给按钮，不让用户白点一次「开始登录」去猜
+  if (sel && sel.type === 'none') {
+    loginStatus('<div class="ov-tip">该方式无需凭据，点「开始登录」即注册账号。</div>');
+  }
 }
 
 function loginStatus(html) { const el = $$('#loStatus'); if (el) el.innerHTML = html; }
 
 // doBegin 发起登录；按范式渲染后续交互
-async function loginBegin() {
+function loginBegin() {
   const m = lc.method;
-  const values = m && m.fields ? collectForm('lf') : {};
+  // begin 阶段不再送 values：字段输入框由 renderLoginFlow 渲染，用户填完走 finish 提交。
+  // （此前在这里 collectForm('lf')，而 #lf 要么不存在、要么是 renderLoginMethods 留下的空壳，
+  // 真正渲染的输入框根本还没出现在 DOM 里。）
+  const body = { channel_id: lc.channel, method: m.id, region: m.region || '' };
   $$('#loStart').disabled = true;
-  try {
-    const br = await api('/core/auth/begin', {
-      method: 'POST',
-      body: JSON.stringify({ channel_id: lc.channel, method: m.id, region: m.region || '', values }),
-    });
-    lc.flow = br.flow_id;
-    lc.terminal = false;
-    renderLoginFlow(br);
-    schedulePoll(br.next_poll_ms || 2000);
-  } catch (err) { loginStatus('发起失败：' + err.message); }
-  finally { $$('#loStart').disabled = false; }
+  return api('/core/auth/begin', { method: 'POST', body: JSON.stringify(body) })
+    .then((br) => {
+      lc.flow = br.flow_id;
+      lc.terminal = false;
+      renderLoginFlow(br);
+      schedulePoll(br.next_poll_ms || 2000);
+    })
+    .catch((err) => loginStatus('发起失败：' + err.message))
+    .finally(() => { $$('#loStart').disabled = false; });
 }
 
 function renderLoginFlow(br) {
@@ -1748,11 +1824,19 @@ function renderLoginFlow(br) {
   if (br.prompt) parts.push(`<div class="ov-note">${br.prompt}</div>`);
   // 只有 loopback_callback 才有回调地址与粘贴兜底
   if (br.callback_url) parts.push(`<div class="frow">本地回调：${br.callback_url}</div>`);
+  // form 型（用户填 Cookie / API Key）：字段由插件声明，core 搬运；W3-73 前这里完全没有输入框
+  const fields = br.fields || {};
+  const isForm = Object.keys(fields).length > 0;
+  if (isForm) parts.push(`<div id="lf">${schemaForm({ properties: fields }, {}, 'lf_')}</div>`);
   if (br.can_paste_callback) {
     parts.push(`<label class="frow">跨机登录：把浏览器跳转后的完整地址粘贴到这里
       <input class="ipt" id="loCallback" placeholder="http://127.0.0.1:xxxxx/callback?code=..."></label>`);
     $$('#loSubmit').hidden = false;
     $$('#loSubmit').textContent = '提交回调';
+  } else if (isForm) {
+    // form 型：提交表单（走 auth.finish 的 values），不再只看 can_paste_callback
+    $$('#loSubmit').hidden = false;
+    $$('#loSubmit').textContent = '提交凭据';
   } else {
     $$('#loSubmit').hidden = true;
   }
@@ -1784,12 +1868,22 @@ async function loginPoll() {
 }
 
 async function loginFinish() {
-  const el = $$('#loCallback');
-  if (!el || !el.value.trim()) { toast('请粘贴回调地址', 'warn'); return; }
+  // 两条路：loopback 的「粘贴回调地址」或 form 型的「提交表单字段」（W3-73）
+  const cb = $$('#loCallback');
+  const body = { flow_id: lc.flow };
+  if (cb && cb.value.trim()) body.callback_url = cb.value.trim();
+  // 只有真渲染了表单才收值；且过滤掉全空的字段（空串/未填）
+  if ($$('#lf')) {
+    const vals = collectForm('lf');
+    const filled = Object.fromEntries(Object.entries(vals).filter(([, v]) => v !== '' && v != null));
+    if (Object.keys(filled).length > 0) body.values = filled;
+  }
+  if (!body.callback_url && !body.values) { toast('请先填写表单或粘贴回调地址', 'warn'); return; }
   try {
-    const st = await api('/core/auth/finish', { method: 'POST', body: JSON.stringify({ flow_id: lc.flow, callback_url: el.value.trim() }) });
+    const st = await api('/core/auth/finish', { method: 'POST', body: JSON.stringify(body) });
     if (st.state === 'success') { lc.terminal = true; if (lc.timer) { clearInterval(lc.timer); lc.timer = null; } loadAccounts(); loadChannels(); }
-    loginStatus(`<div class="ov-tip">状态：${st.state}${st.hint ? ' — ' + st.hint : ''}</div>`);
+    if (st.error) loginStatus(`<div class="ov-tip danger">${st.error.message || st.error.kind}</div>`);
+    else loginStatus(`<div class="ov-tip">状态：${st.state}${st.hint ? ' — ' + st.hint : ''}</div>`);
   } catch (err) { toast('提交失败：' + err.message, 'err'); }
 }
 
@@ -1884,6 +1978,7 @@ window.addEventListener('message', (ev) => {
 // ---------- 启动 ----------
 // 除主题外，先查 gateway 会话：启用了管理口令且未登录时先显示登录框。
 async function startApp() {
+  syncAcctViewSeg();          // 视图切换高亮按 localStorage 恢复（默认卡片）
   await loadTopbar();
   await loadAccounts();
   // iframe 内按 hash 路由进入对应 tab（父宿主拆分页面时用）；无 hash 时默认账号页。

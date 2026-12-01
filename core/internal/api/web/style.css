@@ -123,14 +123,31 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .seg-btn { padding: 6px 14px; background: var(--panel2); border: none; color: var(--muted); cursor: pointer; }
 .seg-btn.active { background: var(--primary); color: var(--on-primary); }
 
-/* 旧版账号页：左侧批量操作，右侧六列渠道按钮；渠道色沿用同一套 --ch-* 变量。 */
+/* 账号页顶部操作行：只剩渠道添加网格（占满整行宽度）。
+   账号页级动作（刷新积分 / 全部签到 / 显示异常账号）与视图切换已下移到 .fn-bar（上下布局）。 */
 .account-actions { align-items: flex-start; }
-.account-actions .pa-left { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
-#accountAddButtons { display: grid; grid-template-columns: repeat(6, max-content); gap: 8px 10px; min-width: 0; } /* max-content 轨道：按钮宽度=内容宽，不拉满（旧版 repeat(6,auto) 同效，但 flex 拉伸下 auto 会被撑开） */
-#accountAddButtons .btn { white-space: nowrap; padding: 6px 10px; font-size: 12px; } /* 渠道按钮配色由 JS 按 chColor(id) 内联下发（旧版 --ch-* 调色板，W3-60） */
+/* 渠道添加网格：六列轨道占满整行，行数随渠道数自然增长；按钮在格内拉伸（长短对齐）。
+   窄屏见下方 @media：改 auto-fit + 118px 下限（最多 6 列，不再硬塞 6 列导致文字出格）。 */
+#accountAddButtons { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px 10px; min-width: 0; flex: 1; }
+#accountAddButtons .btn { white-space: nowrap; padding: 6px 10px; font-size: 12px; overflow: hidden; text-overflow: ellipsis; } /* 渠道按钮配色由 JS 按 chColor(id) 内联下发（旧版 --ch-* 调色板，W3-60） */
 #accountAddButtons .btn.alt:hover { filter: brightness(.88); }
+/* 过渡区（700–840px）：六列等宽把每格压到 ≤120px，长渠道名（如 ＋ WorkBuddyCN）会顶出格宽，
+   这里收紧内边距（省 8px）保证不换行、不溢出、不裁切；840px 以上格宽已安全。 */
+@media (min-width: 701px) and (max-width: 840px) { #accountAddButtons .btn { padding: 6px 6px; } }
+
+/* 功能按钮条（账号页）：左＝刷新积分/全部签到/显示异常账号，右＝卡片⇄列表切换。
+   与汇总条同宽并排在它上方；窄屏随 flex-wrap 换行，不溢出。 */
+.fn-bar {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+  margin-bottom: 12px; padding: 8px 10px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius);
+}
+.fn-spacer { flex: 1; }
+
 .acct-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
-@media (max-width: 700px) { .account-actions { flex-direction: column; } #accountAddButtons { width: 100%; grid-template-columns: repeat(auto-fit, minmax(calc((100% - 50px) / 6), 1fr)); } } /* 与旧版一致：阈值 700px（窄屏才堆叠）；响应式分支也最多 6 列：轨道最小宽 = 容器 1/6（扣 5 个 10px 列间距） */
+/* 列表视图：容器退化为纵向块（否则表格会被网格的两条轨道挤成半宽）。 */
+.acct-grid.list-mode { display: block; }
+@media (max-width: 700px) { #accountAddButtons { width: 100%; grid-template-columns: repeat(auto-fit, minmax(118px, 1fr)); } #accountAddButtons .btn { padding: 8px 10px; } .fn-bar .chk { width: 100%; } } /* 窄屏：改自适应列（118px 下限 ⇒ 最窄 420px 也有 2–3 列，不再硬塞 6 列把文字顶出格）；「显示异常账号」独占一行不被挤 */
 @media (max-width: 640px) { .acct-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* 自定义模型 Provider 列表（一个插件 N 个实例；W3-44） */
@@ -163,10 +180,6 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .tooltip-badge.warn { color: var(--warn); border-color: var(--warn); }
 .tooltip-badge.danger { color: var(--danger); border-color: var(--danger); }
 .tooltip-badge.ok { color: var(--ok); border-color: var(--ok); }
-
-/* 渠道分组标题（账号按渠道分组） */
-.ch-group { grid-column: 1 / -1; display: flex; align-items: center; gap: 8px; margin: 6px 0 0; font-size: 13px; color: var(--muted); }
-.ch-group::after { content: ''; flex: 1; height: 1px; background: var(--border); }
 
 /* 通用勾选框 */
 .chk { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); cursor: pointer; user-select: none; }
@@ -202,10 +215,49 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 .icon-op:hover { color: var(--primary); border-color: var(--primary); background: var(--primary-soft, rgba(99,102,241,.12)); }
 .icon-op.danger:hover { color: var(--danger); border-color: var(--danger); background: rgba(239,68,68,.1); }
 .icon-op.warn:hover { color: var(--warn); border-color: var(--warn); background: rgba(245,158,11,.12); }
+.ch-badge { color: #fff; font-weight: 500; }
 /* 卡片状态色（旧版同款）：冷却左边框、停用半透明 */
 .acct-card.cooling { border-left: 3px solid var(--warn); }
 .acct-card.disabled { opacity: .55; }
 .credits.clickable { cursor: pointer; }
+
+/* ===== 账号列表视图（卡片的替代形态，两视图互斥） =====
+   单表、唯一表头，表体按渠道排序后混排（无分组行、无渠道小计）。
+   min-width 取五列内容下限，极窄视口由 .tbl-scroll 横滚展示全部列，不裁列、不降级回卡片。 */
+.tbl-scroll { overflow-x: auto; }
+.acct-table { width: 100%; border-collapse: collapse; font-size: 13px; min-width: 560px; }
+.acct-table th, .acct-table td { padding: 7px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
+.acct-table thead th { color: var(--muted); font-weight: 500; font-size: 12px; white-space: nowrap; }
+.acct-table tbody tr:last-child td { border-bottom: 0; }
+.acct-table .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.acct-table thead th.num { text-align: right; /* 表头用 .acct-table thead th 的 left 会盖掉 .num，这里显式对齐数字列。
+   右侧再让出一个「单位带」宽度：数字右对齐、单位小字紧跟其后，不留带会把列名「积分」顶到「可用积分」上面而不是数字上方。 */
+  padding-right: 54px; }
+.acct-table .cell-platform { white-space: nowrap; }
+.acct-table .cell-acct { width: 100%; max-width: 260px; overflow-wrap: anywhere; } /* width:100% 让账号列吸走剩余宽度，其余四列保持内容宽 */
+.acct-table .cell-acct .nick { font-weight: 600; font-size: 13px; cursor: pointer; }
+.acct-table .cell-acct .nick:hover { color: var(--primary); }
+.acct-table .cell-uid { font-size: 11px; color: var(--muted); }
+/* 积分格沿用卡片语义类 .acct-credits（明细/回写两条链路都认它），并按列表字号缩小一点。 */
+.acct-table .cell-credits { font-size: 14px; font-weight: 700; }
+.acct-table .cell-credits .credit-num { font-size: 14px; color: var(--text); }
+.acct-table .cell-credits .credit-unit { font-size: 11px; color: var(--muted); font-weight: 400; margin-left: 4px; }
+.acct-table .cell-credits .credit-expiring { font-size: 11px; color: var(--warn); font-weight: 400; }
+.acct-table .cell-credits.clickable { cursor: pointer; }
+.acct-table .cell-credits.clickable:hover { text-decoration: underline dotted; text-underline-offset: 3px; }
+.acct-table .cell-tags { white-space: normal; }
+.acct-table .cell-tags .tooltip-badge { margin: 1px 4px 1px 0; max-width: 150px; }
+.acct-table .cell-ops { text-align: right; white-space: nowrap; }
+.acct-table .cell-ops .acct-ops { margin-left: 0; justify-content: flex-end; }
+.acct-table tr.disabled-row { opacity: .5; }
+.acct-table tr.cooling-row td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
+/* 窄屏紧凑档：字号与内边距收紧，列仍不隐藏（横滚兜底）。 */
+@media (max-width: 700px) {
+  .acct-table { font-size: 12px; min-width: 520px; }
+  .acct-table th, .acct-table td { padding: 6px 6px; }
+  .acct-table .cell-credits { font-size: 13px; }
+  .acct-table .cell-credits .credit-num { font-size: 13px; }
+}
 /* 积分流水分页条 */
 .pager { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
 .pg-info { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }

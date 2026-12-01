@@ -83,7 +83,7 @@ func (s *Server) authMethods(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	res, err := s.RT.Call(r.Context(), ch.PluginID, "auth.methods", map[string]any{
-		"config": ch.Config, "region": ch.Config["region"],
+		"config": s.chCfg(ch), "region": ch.Config["region"],
 	})
 	if err != nil {
 		return errf("%v", err)
@@ -119,7 +119,7 @@ func (s *Server) authBegin(w http.ResponseWriter, r *http.Request) error {
 		"method": orDefault(body.Method, "default"),
 		"region": body.Region,
 		"values": body.Values,
-		"config": ch.Config,
+		"config": s.chCfg(ch),
 	})
 	if err != nil {
 		Logf("渠道 %s 发起登录失败: %v", ch.ID, err)
@@ -127,9 +127,60 @@ func (s *Server) authBegin(w http.ResponseWriter, r *http.Request) error {
 	}
 	var br authflow.BeginResult
 	_ = json.Unmarshal(res.Result, &br)
+	// W3-73：`form` 型流程必须带表单字段，否则前端只能显示一句提示、用户无处提交。
+	// 插件未回时从 auth.methods 的同名方法补齐（core 不发明字段，只搬运插件已声明的 Fields）。
+	if br.Fields == nil {
+		br.Fields = s.methodFields(r, ch, br.Method, body.Region)
+		if br.Fields != nil {
+			if fixed, merr := json.Marshal(br); merr == nil {
+				res.Result = fixed
+			}
+		}
+	}
 	rememberFlow(br.FlowID, ch.ID, ch.PluginID, orDefault(body.Region, br.Method))
 	Logf("渠道 %s 发起登录（方式 %s，类型 %s）", ch.ID, br.Method, br.Type)
 	writeJSON(w, json.RawMessage(res.Result))
+	return nil
+}
+
+// methodFields 从插件的 auth.methods 里找出指定方法的 Fields（找不到返回 nil）。
+//
+// 只在插件没在 BeginResult 里带 fields 时调用，避免每次登录都多一次插件调用以外的开销
+// （auth.methods 本就是前端进登录向导时先调的，这里复用同一条链路、不复用其结果，
+// 是因为一请求一进程下 core 不持有插件返回的任何缓存）。
+func (s *Server) methodFields(r *http.Request, ch *config.ChannelConfig, method, region string) map[string]any {
+	if !s.hasCap(ch.PluginID, "auth.methods") {
+		return nil
+	}
+	res, err := s.RT.Call(r.Context(), ch.PluginID, "auth.methods", map[string]any{
+		"config": s.chCfg(ch), "region": ch.Config["region"],
+	})
+	if err != nil {
+		return nil
+	}
+	var mr authflow.MethodsResult
+	if json.Unmarshal(res.Result, &mr) != nil {
+		return nil
+	}
+	var first *authflow.Method
+	for i := range mr.Methods {
+		m := &mr.Methods[i]
+		if method != "" && m.ID != method && m.ID != "default" {
+			continue
+		}
+		if region != "" && m.Region != "" && m.Region != region {
+			continue
+		}
+		if m.Fields != nil {
+			return m.Fields
+		}
+		if first == nil {
+			first = m
+		}
+	}
+	if first != nil {
+		return first.Fields
+	}
 	return nil
 }
 
@@ -154,7 +205,7 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) error {
 				continue
 			}
 			if res, err := s.RT.Call(r.Context(), ch.PluginID, "auth.status",
-				map[string]any{"flow_id": body.FlowID, "config": ch.Config}); err == nil {
+				map[string]any{"flow_id": body.FlowID, "config": s.chCfg(ch)}); err == nil {
 				var st authflow.StatusResult
 				if json.Unmarshal(res.Result, &st) == nil && st.State != authflow.StateExpired {
 					rememberFlow(body.FlowID, ch.ID, ch.PluginID, "")
@@ -174,7 +225,7 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) error {
 		return errf("渠道已删除: %s", f.ChannelID)
 	}
 	res, err := s.RT.Call(r.Context(), f.PluginID, "auth.status",
-		map[string]any{"flow_id": body.FlowID, "config": ch.Config})
+		map[string]any{"flow_id": body.FlowID, "config": s.chCfg(ch)})
 	if err != nil {
 		return errf("%v", err)
 	}
@@ -269,10 +320,11 @@ func (s *Server) accountsSync(w http.ResponseWriter, r *http.Request) error {
 // upsert 串行做——Store.Update 是读改写，不能并发。
 func (s *Server) SyncAccounts(ctx context.Context) int {
 	type task struct {
-		ch       *config.ChannelConfig
-		res      jsonl.Msg
-		err      error
-		reported []string // 该渠道插件实际上报的 RemoteUID 集（同步成功时非 nil）
+		ch        *config.ChannelConfig
+		res       jsonl.Msg
+		err       error
+		reported  []string // 该渠道插件实际上报的 RemoteUID 集（同步成功时非 nil）
+		listEmpty bool     // 插件成功返回但一个账号都没报（W3-73：不可据此删账号）
 	}
 	tasks := make([]task, 0, len(s.Store.Get().Channels))
 	for _, ch := range s.Store.Get().Channels {
@@ -314,9 +366,13 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 		if json.Unmarshal(t.res.Result, &out) != nil {
 			continue
 		}
-		// 记录该渠道插件实际上报的凭据标识（AuthFile 优先，与 upsertAccount 的 remote 口径一致），
-		// 用于下面清除「插件不再上报」的陈旧账号。
-		t.reported = make([]string, 0, len(out.Accounts))
+		// W3-73：`accounts.list` 成功但返回空列表时不能据此删账号。
+		// 最常见的空列表原因不是「用户删了凭据」而是「插件读不到」（共享 auths 目录下
+		// 文件名不合本插件前缀、凭据被挪动），而删账号是不可逆的用户资产损失。
+		// 真要删账号有显式入口：POST /core/accounts/{uid}/remove。
+		if len(out.Accounts) == 0 {
+			t.listEmpty = true
+		}
 		for j := range out.Accounts {
 			remote := orDefault(out.Accounts[j].AuthFile, out.Accounts[j].UID)
 			if remote == "" {
@@ -334,6 +390,13 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 	for i := range tasks {
 		t := &tasks[i]
 		if t.reported == nil {
+			continue
+		}
+		if t.listEmpty {
+			if n := s.countAccounts(t.ch.ID); n > 0 && s.Log != nil {
+				s.Log.Infof("渠道 %s 的 accounts.list 返回空，但本地有 %d 个账号："+
+					"保留不动（若确实要删，请用 POST /core/accounts/{uid}/remove）", t.ch.ID, n)
+			}
 			continue
 		}
 		live := make(map[string]bool, len(t.reported))
@@ -362,9 +425,20 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 			})
 			s.Pool.Remove(uid)
 		}
-		n += len(dead) // 计入变更量，让调用方能感知发生了清理
-		if s.Log != nil {
+			n += len(dead) // 计入变更量，让调用方能感知发生了清理
+			if s.Log != nil {
 			s.Log.Infof("同步清理陈旧账号 %d 个（渠道 %s）", len(dead), t.ch.ID)
+		}
+	}
+	return n
+}
+
+// countAccounts 返回指定渠道当前的账号数（同步保护的同源数据）。
+func (s *Server) countAccounts(channelID string) int {
+	n := 0
+	for _, x := range s.Store.Get().Accounts {
+		if x.ChannelID == channelID {
+			n++
 		}
 	}
 	return n
@@ -395,7 +469,7 @@ func (s *Server) authFinish(w http.ResponseWriter, r *http.Request) error {
 	}
 	res, err := s.RT.Call(r.Context(), f.PluginID, "auth.finish", map[string]any{
 		"flow_id": body.FlowID, "callback_url": body.CallbackURL,
-		"values": body.Values, "config": ch.Config,
+		"values": body.Values, "config": s.chCfg(ch),
 	})
 	if err != nil {
 		return errf("%v", err)
@@ -418,7 +492,7 @@ func (s *Server) authCancel(w http.ResponseWriter, r *http.Request) error {
 	}
 	if ch := s.Store.Channel(f.ChannelID); ch != nil {
 		_, _ = s.RT.Call(r.Context(), f.PluginID, "auth.cancel",
-			map[string]any{"flow_id": body.FlowID, "config": ch.Config})
+			map[string]any{"flow_id": body.FlowID, "config": s.chCfg(ch)})
 	}
 	forgetFlow(body.FlowID)
 	Logf("登录流程已取消: %s", body.FlowID)

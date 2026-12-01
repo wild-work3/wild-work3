@@ -90,7 +90,7 @@ func runModels(a *application) {
 		item := map[string]any{"enabled": ch.Enabled, "plugin": ch.PluginID, "configured": ch.Models}
 		if ch.PluginID != "" {
 			if res, err := a.rt.Call(ctx, ch.PluginID, "models.list",
-				map[string]any{"config": ch.Config}); err == nil && len(res.Result) > 0 {
+				map[string]any{"config": ch.EffectiveConfig(a.store.Get().Proxy, a.store.Get().ProxyEnabled)}); err == nil && len(res.Result) > 0 {
 				var v struct {
 					Models []struct {
 						ID string `json:"id"`

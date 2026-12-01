@@ -250,6 +250,14 @@ func fakeReq() *chat.GenerateRequest {
 // TestChatStreamHooksArePipelined 验「链与渠道并行、事件边到边穿链」：
 // 上游 40 帧 × 20ms ≈ 800ms，若首帧在 400ms 内到达就是流水线；若退化成先收集再回放，
 // 首帧必然 ≥800ms（整段生成时长）。
+//
+// 阈值的写法（2026-12-01 修）：早期用「首帧 < 400ms」这个**绝对**值，在 `go test ./core/...`
+// 并行跑包时偶发失败（实测 439ms / 633ms）。失败的原因不是链退化成缓存，而是
+// 本例要真 spawn 两个假插件进程（渠道 + 拦截器），Windows 上 CreateProcess ≈ 7–20ms，
+// 并行包测试抢 CPU 时这段**常数开销**可以涨到数百毫秒——它叠在首帧上，与「是否流水线」无关。
+// 判据改为「首帧远早于整段结束」：缓存实现的首帧必然 ≈ 整段（差值趋近 0），
+// 流水线实现的首帧 = 启动开销 + 一帧，无论启动开销多大，差值都接近整段时长。
+// 保留 400ms 的下限断言会把机器负载写进测试，是错的。
 func TestChatStreamHooksArePipelined(t *testing.T) {
 	m := newFakeManager(t)
 	t.Setenv("WW3_FAKE_N", "40")
@@ -268,8 +276,11 @@ func TestChatStreamHooksArePipelined(t *testing.T) {
 	if n != 40 {
 		t.Fatalf("下游事件数 = %d，期望 40", n)
 	}
-	if first > 400*time.Millisecond {
-		t.Fatalf("首帧延迟 %v（整段 %v）——拦截器链不是流水线，事件被缓存到渠道结束后才回放", first, total)
+	// 核心判据：首帧必须显著早于整段结束（缓存实现下 first ≈ total）。
+	// 留 300ms 余量覆盖「启动 + 首批帧」的争取；上游 40×20ms=800ms 远大于它。
+	t.Logf("[观测] first=%v total=%v 差值=%v", first, total, total-first)
+	if first > total-300*time.Millisecond {
+		t.Fatalf("首帧延迟 %v 接近整段 %v——拦截器链不是流水线，事件被缓存到渠道结束后才回放", first, total)
 	}
 	if total < 700*time.Millisecond {
 		t.Fatalf("整段仅 %v：假渠道的 20ms/帧节奏没生效，本用例的时序前提不成立", total)

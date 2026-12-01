@@ -49,6 +49,17 @@ type FallbackEvent struct {
 	Channel string `json:"channel"` // 渠道实例 ID
 }
 
+// chCfg 返回「下发给插件的渠道配置」= 渠道配置 + core 级代理注入（W3-73）。
+//
+// 所有控制面与动作面调用都必须经此函数；直接用 ch.Config 会让用户配的代理失效。
+func (s *Server) chCfg(ch *config.ChannelConfig) map[string]any {
+	if ch == nil {
+		return nil
+	}
+	cfg := s.Store.Get()
+	return ch.EffectiveConfig(cfg.Proxy, cfg.ProxyEnabled)
+}
+
 // fbRingCap 降级记录保留条数（旧版同值：200）。
 const fbRingCap = 200
 
@@ -621,7 +632,7 @@ func (s *Server) RefreshAllModelsAsync() <-chan struct{} {
 	jobs := make([]runtime.Job, 0, len(chans))
 	for _, ch := range chans {
 		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "models.list",
-			Params: map[string]any{"config": ch.Config}})
+			Params: map[string]any{"config": s.chCfg(&ch)}})
 	}
 	go func() {
 		defer close(done)
@@ -711,7 +722,7 @@ func (s *Server) RefreshAllAccountsAsync() <-chan struct{} {
 }
 
 func (s *Server) channelModelsRefresh(w http.ResponseWriter, r *http.Request, ch *config.ChannelConfig) error {
-	res, err := s.RT.Call(r.Context(), ch.PluginID, "models.list", map[string]any{"config": ch.Config})
+	res, err := s.RT.Call(r.Context(), ch.PluginID, "models.list", map[string]any{"config": s.chCfg(ch)})
 	if err != nil {
 		return errf("拉取模型失败: %v", err)
 	}
@@ -929,7 +940,7 @@ func (s *Server) checkinAll(w http.ResponseWriter, r *http.Request) error {
 			continue
 		}
 		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "accounts.checkin",
-			Params: map[string]any{"config": ch.Config}})
+			Params: map[string]any{"config": s.chCfg(ch)}})
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(len(jobs)+1)*time.Minute)
 	defer cancel()
@@ -1315,16 +1326,26 @@ func (s *Server) failLogs(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// ---- 日志环形缓冲（供 /api/logs；主流程日志仍写 stderr）----
-
+// ---- 日志：环形缓冲（供 /api/logs）+ 可选落盘（core.log）----
+//
+// W3-73：此前 Logf 只写内存环形缓冲，**不落 core.log**，于是「发起登录 / 登录成功 /
+// 账号保存失败」这类关键事件在落盘日志里查不到。现双写。
 var (
-	logMu  sync.Mutex
-	logBuf []string
+	logMu   sync.Mutex
+	logBuf  []string
+	logSink *cli.Logger
 )
 
 const logCap = 500
 
-// Logf 记录一条管理面可见的日志（不写 stderr，避免与 main 的 stderr 重复）。
+// SetLogSink 注入落盘日志（core 启动时调一次；nil 表示只进内存缓冲）。
+func SetLogSink(l *cli.Logger) {
+	logMu.Lock()
+	logSink = l
+	logMu.Unlock()
+}
+
+// Logf 记录一条管理面可见的日志（环形缓冲 + 落盘 core.log）。
 func Logf(format string, a ...any) {
 	line := time.Now().Format("15:04:05 ") + fmt.Sprintf(format, a...)
 	logMu.Lock()
@@ -1332,7 +1353,11 @@ func Logf(format string, a ...any) {
 	if len(logBuf) > logCap {
 		logBuf = logBuf[len(logBuf)-logCap:]
 	}
+	sink := logSink
 	logMu.Unlock()
+	if sink != nil {
+		sink.Infof("[api] %s", line)
+	}
 }
 
 // Logs 返回最近 n 条日志（n<=0 取全部）。

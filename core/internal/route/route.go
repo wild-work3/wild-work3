@@ -56,6 +56,23 @@ func (r *Router) logf(format string, a ...any) {
 	}
 }
 
+// proxy 返回 core 级代理 URL 与启用状态（W3-73）。
+//
+// 这里只取当前配置快照：改代理后不需要重启，下一次请求即生效。
+func (r *Router) proxy() string {
+	if r.Store == nil {
+		return ""
+	}
+	return r.Store.Get().Proxy
+}
+
+func (r *Router) proxyEnabled() bool {
+	if r.Store == nil {
+		return false
+	}
+	return r.Store.Get().ProxyEnabled
+}
+
 // hardDur 本次硬冷却时长：配了每日发奖窗口时截到窗口（R73），否则等于池子的 hard。
 func (r *Router) hardDur() time.Duration {
 	base := r.Pool.HardCooldown()
@@ -315,7 +332,7 @@ func (r *Router) try(ctx context.Context, req *chat.GenerateRequest, c cand, h H
 		wrapped := &countHandler{h: h, emitted: &emitted}
 		req2 := *req
 		req2.Model = c.model
-		req2.ChannelConfig = channelConfigJSON(ch)
+		req2.ChannelConfig = channelConfigJSON(ch, r.proxy(), r.proxyEnabled())
 		// Pass B：channel 作用域规则（W3-35）。从 pristine req 重建（req2 只改了 model/config），
 		// 故 fallback 到下一渠道时不会累积上一个渠道的改写。
 		if r.Rules != nil && r.Rules.HasChannelRules(ch.ID) {
@@ -547,11 +564,11 @@ func orDefault(v, def string) string {
 	return v
 }
 
-func channelConfigJSON(ch *config.ChannelConfig) json.RawMessage {
+func channelConfigJSON(ch *config.ChannelConfig, proxy string, proxyEnabled bool) json.RawMessage {
 	if ch == nil {
 		return nil
 	}
-	b, err := json.Marshal(ch.Config)
+	b, err := json.Marshal(ch.EffectiveConfig(proxy, proxyEnabled))
 	if err != nil {
 		return nil
 	}
