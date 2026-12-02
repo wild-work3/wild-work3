@@ -416,6 +416,12 @@ func hasContent(dir string) bool {
 	return err == nil && len(ents) > 0
 }
 
+// exeCandidates 列出插件目录根下的入口候选（忽略升级备份与安装半成品）。
+//
+// 判定顺序：① 有 entry.json 时由它指定（多文件插件）；② 否则挑「内容真的是可执行体」的文件。
+//
+// 不能按扩展名判：发布资产名是 `<id>-<ver>-<os>-<arch>`（如 kilo-1.0.1-linux-amd64），
+// filepath.Ext 会把它当成 `.1-linux-amd64`，任何白名单都会被真实文件名绕过。
 func exeCandidates(dir string) ([]string, error) {
 	ents, err := os.ReadDir(dir)
 	if err != nil {
@@ -423,32 +429,71 @@ func exeCandidates(dir string) ([]string, error) {
 	}
 	var out []string
 	for _, e := range ents {
-		if e.IsDir() || !isExeName(e.Name()) {
+		if e.IsDir() || strings.HasPrefix(e.Name(), ".") {
 			continue
 		}
-		out = append(out, e.Name())
+		if isExecutable(filepath.Join(dir, e.Name())) {
+			out = append(out, e.Name())
+		}
 	}
 	return out, nil
 }
 
-func isExeName(name string) bool {
-	low := strings.ToLower(name)
-	switch filepath.Ext(low) {
-	case ".exe", ".bat", ".cmd", ".sh":
+// isExecutable 判定是否可当作入口。
+//
+// 两道判据（任一命中即可，**不依赖交付物词干**）：
+//  ① 文件头是可执行体魔数：PE(MZ)/ELF/Mach-O/shebang；
+//  ② 扩展名是 shell 脚本（.bat/.cmd/.sh）——脚本正文是文本，无法按魔数识别，只能认扩展名。
+//
+// 这样 `kilo-1.0.1-linux-amd64` 这种带点但实为 ELF 的发布资产能被正确识别，
+// 而 .json/.md/LICENSE 这类纯文本两头都不命中（无需维护黑名单）。
+func isExecutable(path string) bool {
+	switch strings.ToLower(filepath.Ext(path)) {
+	case ".bat", ".cmd", ".sh":
 		return true
-	case "":
-		return low != "license" && low != "notice" && !strings.HasSuffix(low, ".md")
-	default:
+	}
+	f, err := os.Open(path)
+	if err != nil {
 		return false
 	}
+	defer f.Close()
+	var b [4]byte
+	if _, err := io.ReadFull(f, b[:]); err != nil {
+		return false
+	}
+	// PE/COFF："MZ"
+	if b[0] == 'M' && b[1] == 'Z' {
+		return true
+	}
+	// ELF：0x7F 'E' 'L' 'F'
+	if b[0] == 0x7F && b[1] == 'E' && b[2] == 'L' && b[3] == 'F' {
+		return true
+	}
+	// Unix 脚本："#!"
+	if b[0] == '#' && b[1] == '!' {
+		return true
+	}
+	// Mach-O 魔数（小端/大端、32/64 位、fat）
+	switch b {
+	case [4]byte{0xFE, 0xED, 0xFA, 0xCE}, [4]byte{0xFE, 0xED, 0xFA, 0xCF},
+		[4]byte{0xCE, 0xFA, 0xED, 0xFE}, [4]byte{0xCF, 0xFA, 0xED, 0xFE},
+		[4]byte{0xCA, 0xFE, 0xBA, 0xBE}:
+		return true
+	}
+	return false
 }
 
+// moveFile 把 src 移到 dst（跨盘退化为复制），并**保守一个可执行权限位**。
+//
+// 为什么要手动 Chmod：`FetchFile` 下载的临时文件是 0644，`os.Rename` 会原样保留这个权限，
+// 于是 Linux/macOS 上装好的插件**不可执行**（Windows 没有权限位，本机永远测不出来）。
+// 发布资产都是可执行体，所以直接补 0755。
 func moveFile(src, dst string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 	if err := os.Rename(src, dst); err == nil {
-		return nil
+		return os.Chmod(dst, 0o755)
 	}
 	in, err := os.Open(src)
 	if err != nil {
@@ -466,6 +511,7 @@ func moveFile(src, dst string) error {
 	if err := out.Close(); err != nil {
 		return err
 	}
+	_ = os.Chmod(dst, 0o755) // umask 可能把位又压掉，显式再补一次
 	return os.Remove(src)
 }
 

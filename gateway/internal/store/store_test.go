@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -102,5 +103,43 @@ func TestZipDirRoundTrip(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dst, "sub", "b.json")); err != nil {
 		t.Fatalf("子目录未还原: %v", err)
+	}
+}
+
+// 单文件插件的发布资产是**裸二进制**（不再是 zip）：装完后入口就是那个文件名，
+// 且必须保留可执行位——Linux/macOS 上丢了 0755 就 spawn 不起来（Windows 无此位，不看）。
+func TestStageBareBinaryKeepsExecBit(t *testing.T) {
+	root := t.TempDir()
+	stage := filepath.Join(root, "stage")
+	if err := os.MkdirAll(stage, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟 download 落地的裸二进制（FetchFile 以 0644 创建，安装器必须自己补可执行位）
+	pkg := filepath.Join(root, "pkg")
+	if err := os.WriteFile(pkg, []byte("#!/bin/sh\necho hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	name := "kilo-1.0.1-linux-amd64"
+	if err := moveFile(pkg, filepath.Join(stage, name)); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := pickEntry(stage)
+	if err != nil {
+		t.Fatalf("裸二进制应被识别为入口: %v", err)
+	}
+	if filepath.Base(ent) != name {
+		t.Fatalf("入口名应为资产文件名 %q，实际 %q", name, filepath.Base(ent))
+	}
+	if b, err := os.ReadFile(ent); err != nil || len(b) == 0 {
+		t.Fatalf("二进制内容丢失: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		fi, err := os.Stat(ent)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm()&0o111 == 0 {
+			t.Fatalf("裸二进制必须可执行，实际权限 %v", fi.Mode().Perm())
+		}
 	}
 }

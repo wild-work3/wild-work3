@@ -9,7 +9,7 @@
 #   --target 交叉编译目标（windows|linux|darwin / amd64|arm64），缺省 = 本机
 #   --clean  只清本仓 dist/ 里的产物（不动运行数据目录）
 #   --debug  保留符号表/DWARF 与本机路径，便于本地排障
-#   --zip    给两个官方样板再各打一个插件包 + 打 main.zip（core + 两样板），包名带平台后缀
+#   --zip    额外产出发版资产：官方样板各一个裸二进制 + main.zip（core + 两样板，多文件必须打包）
 #
 # 包名带平台后缀是强制约定（W3-55）：同一版本要为 6 个平台各发一个包，
 # 注册文件的 versions[].file 靠它区分。单一可执行文件在各平台的形态：
@@ -116,33 +116,29 @@ if [ "$DO_ZIP" = 1 ]; then
     WW3_DATA="$OUT/.data" "$bin" manifest --out "$tmp"   # 临时数据根：否则插件会在 dist/ 落下 logs/
     id=$(sed -n 's/.*"id":[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp" | head -1)
     ver=$(sed -n 's/.*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$tmp" | head -1)
-    [ -n "$id" ] && [ -n "$ver" ] || { echo "[zip] $stem 的 manifest 缺 id/version" >&2; exit 1; }
+    [ -n "$id" ] && [ -n "$ver" ] || { echo "[pkg] $stem 的 manifest 缺 id/version" >&2; exit 1; }
     pkg_exe="$stem"
     [ "$GOOS_T" = "windows" ] && pkg_exe="$stem.exe"
-    pkgname="$id-$ver-$GOOS_T-$GOARCH_T.zip"
-    work="$OUT/pkg-$id"
-    rm -rf "$work"; mkdir -p "$work"
-    cp "$OUT/$pkg_exe" "$work/$pkg_exe"                     # W3-58：包根只有可执行文件（不再放 manifest.json）
+    # 发版资产 = **裸二进制**（官方样板与第三方插件同形），文件名带平台后缀避免互相覆盖。
+    pkgname="$id-$ver-$GOOS_T-$GOARCH_T"
+    [ "$GOOS_T" = "windows" ] && pkgname="$pkgname.exe"
+    cp -f "$OUT/$pkg_exe" "$OUT/$pkgname"
+    chmod 0755 "$OUT/$pkgname" 2>/dev/null || true   # Windows 忽略，Linux/macOS 必须可执行
     rm -f "$tmp"
-    rm -f "$OUT/$pkgname"
-    case "$ZIPPER" in
-      */zip) ( cd "$work" && zip -q "../$pkgname" "$pkg_exe" ) ;;
-      *)     ( cd "$work" && "$ZIPPER" -a -cf "../$pkgname" "$pkg_exe" ) ;;
-    esac
-    rm -rf "$work"
     if command -v sha256sum >/dev/null; then
       ( cd "$OUT" && sha256sum "$pkgname" | tee "$pkgname.sha256" )
     elif command -v shasum >/dev/null; then
       ( cd "$OUT" && shasum -a 256 "$pkgname" | tee "$pkgname.sha256" )
     fi
-    echo "[zip] dist/$pkgname"
+    echo "[pkg] dist/$pkgname"
   done
 
-  # main.zip = core + 两个官方样板（W3-48 §3.2：gateway 不在包内，它不自动更新）
-  # 安装器按 `<exe 词干>.manifest.json` 配对（main.zip 是唯一保留清单的交付物，W3-58），故样板清单改名
+  # main.zip 是唯一保留的 zip：它是**多文件包**（core + 两个官方样板 + 各自的 manifest.json），
+  # 安装器靠 `<exe 词干>.manifest.json` 配对区分包内成员（W3-58），裸二进制无法表达多文件。
+  # 注意 gateway 不在包内——它不自动更新（W3-38）。
   cbin=$(hx "ww3-core" "./core")
   cver=$("$cbin" --version 2>/dev/null | sed -n 's/^ww3-core \([0-9][0-9.]*\).*/\1/p' | head -1)
-  [ -n "$cver" ] || { echo "[zip] 读不出 ww3-core 版本号" >&2; exit 1; }
+  [ -n "$cver" ] || { echo "[pkg] 读不出 ww3-core 版本号" >&2; exit 1; }
   work="$OUT/pkg-main"
   rm -rf "$work"; mkdir -p "$work"
   core_exe="ww3-core"
@@ -169,7 +165,7 @@ if [ "$DO_ZIP" = 1 ]; then
   elif command -v shasum >/dev/null; then
     ( cd "$OUT" && shasum -a 256 "$pkgname" | tee "$pkgname.sha256" )
   fi
-  echo "[zip] dist/$pkgname (core + ${SAMPLES[*]})"
+  echo "[pkg] dist/$pkgname (core + ${SAMPLES[*]})"
   rm -rf "$OUT/.data" "$HELPER"
 fi
 

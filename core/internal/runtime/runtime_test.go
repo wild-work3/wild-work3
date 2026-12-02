@@ -3,6 +3,7 @@ package runtime
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -67,7 +68,7 @@ func TestEntryOf(t *testing.T) {
 
 	// 单二进制插件：无 entry.json，目录里只有一个可执行文件
 	d3 := t.TempDir()
-	mustWrite(t, filepath.Join(d3, "workbuddy-ext.exe"), "x")
+	mustWriteExe(t, filepath.Join(d3, "workbuddy-ext.exe"))
 	mustWrite(t, filepath.Join(d3, "README.md"), "doc") // 文档不参选
 	if e, err := EntryOf(d3); err != nil || filepath.Base(e.Exe) != "workbuddy-ext.exe" {
 		t.Fatalf("单可执行文件应被采纳: %+v %v", e, err)
@@ -75,15 +76,15 @@ func TestEntryOf(t *testing.T) {
 
 	// 多候选且无 entry.json → 入口不明确（不猜）
 	d4 := t.TempDir()
-	mustWrite(t, filepath.Join(d4, "a.exe"), "x")
-	mustWrite(t, filepath.Join(d4, "b.exe"), "y")
+	mustWriteExe(t, filepath.Join(d4, "a.exe"))
+	mustWriteExe(t, filepath.Join(d4, "b.exe"))
 	if _, err := EntryOf(d4); err == nil {
 		t.Fatal("多可执行文件且无 entry.json 应报入口不明确")
 	}
 
 	// 备份包与半成品目录不参选
 	d5 := t.TempDir()
-	mustWrite(t, filepath.Join(d5, "a.exe"), "x")
+	mustWriteExe(t, filepath.Join(d5, "a.exe"))
 	mustWrite(t, filepath.Join(d5, "a-0.9.0.bak.zip"), "zip")
 	if _, err := EntryOf(d5); err != nil {
 		t.Fatalf("备份包不应造成入口歧义: %v", err)
@@ -116,6 +117,24 @@ func mustWrite(t *testing.T, path, body string) {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// mustWriteExe 写一个「文件头像真可执行体」的假二进制。
+//
+// 入口判定按文件头嗅探（发布资产名 <id>-<ver>-<os>-<arch> 含点，靠扩展名判会漏），
+// 所以 fixture 不能再塞纯文本 "x"——那是个连自己都识别不出的假 exe。
+func mustWriteExe(t *testing.T, path string) {
+	t.Helper()
+	magic := "MZ" // PE 判定只需两字节 MZ，不必是完整 PE 头
+	if runtime.GOOS != "windows" {
+		magic = "\x7fELF"
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(magic+"fake-binary"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 }
