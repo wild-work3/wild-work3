@@ -130,7 +130,7 @@ curl -N http://127.0.0.1:7863/v1/messages -H "x-api-key: <api-key>" -H "anthropi
 
 两条路，都不依赖任何 SDK 模块：
 
-1. **复制 `protocol/` 代码级复用**（Go 插件推荐；独立仓放 `internal/protocol/` 副本，契约副本需与主仓一致）。
+1. **`go get github.com/wild-work3/ww3-protocol`**（Go 插件推荐；再 `go mod vendor` 提交 vendor/，克隆即可离线构建。早期做法是复制 `main/protocol/` 到自仓 `internal/protocol/`，已于 W3-80 全员迁移为远程依赖）。
 2. **按文本契约自选语言实现**：一行一个 JSON 对象 + `\n`，请求 `{"v":1,"id":"r1","op":"invoke","method":"chat.generate","params":{...}}`，响应是同 `id` 的 `op:"event"` 序列 + 一条 `op:"result"`；stdout 只出协议，日志走 stderr。
 
 必需命令 `call` / `manifest` / `ping`（`call` 是**唯一运行形态**，也是 core 调插件的方式：读一条 invoke → 发事件 + 一条 result → 退出；早期 `stdio` 常连形态已删除）。另有一个条件必需命令 `serve`（仅当 manifest 声明了 `ui` 时必须实现）。渠道插件声明 `capabilities.conversation = ["chat.generate"]`，拦截器插件声明 `["hook.stream"]`；`manifest` 自报的 `id` 必须与商店条目 ID、数据归属前缀同源（安装器会跑一次入口 `manifest` 对表）。
