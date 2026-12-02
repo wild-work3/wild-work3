@@ -65,10 +65,13 @@ func Manifest() meta.Manifest {
 		Icon:        "hook",
 		Color:       "#faad14",
 		Description: "检测思考链死循环（机械复读/空转），命中即中断生成并向下游报错。",
-		// UI slot（W3-66 §Agent）：贡献一个**主面板仪表盘**，内容是工具总线的开关与调用台账。
+		// UI slot（W3-66/W3-79）：贡献一个**主面板仪表盘**，内容是工具总线的开关与调用台账。
 		// 配置也放这个页面（不注册 settings slot）。
+		// 标题叫「插件工具管理」而不是「Agent 工具」：它管的是**所有插件声明的 tools[]**
+		// （不限于本插件），且名字与旁边的「插件管理」（装卸插件）要能区分——
+		// 前者管工具开关与调用台账，后者管插件装卸。
 		UI: &meta.UI{Main: []meta.Slot{{
-			ID: "agent", Title: "Agent 工具", Entry: "index.html",
+			ID: "agent", Title: "插件工具管理", Entry: "index.html",
 		}}},
 	}
 }

@@ -49,8 +49,9 @@
 Go 1.26.6。仓库根即 module `wild-work3/main`，自带独立构建脚本（不依赖任何外部脚本）：
 
 ```bash
-bash build.sh          # 产出 dist/{wild-work3,ww3-core,custom-api-ext,agent-hook}.exe
-bash build.sh --zip    # 顺带给两个官方样板各打一个插件包 dist/<id>-<version>.zip（包根 = exe + manifest.json）
+bash build.sh          # 产出 dist/{wild-work3,ww3-core,custom-api-ext,agent-hook}[.exe]，平台由 --target 决定
+bash build.sh --target linux/arm64   # 交叉编译（CI 用；6 平台矩阵见 .github/workflows）
+bash build.sh --zip    # 顺带打插件包：dist/<id>-<version>-<os>-<arch>.zip（包根**只有 exe**）+ dist/main-<ver>-<os>-<arch>.zip
 bash build.sh --clean  # 只清 dist/ 里的产物，不动运行数据；--debug 保留符号表与本机路径
 ```
 
@@ -63,9 +64,9 @@ go build -trimpath "-ldflags=-s -w" -o dist/custom-api-ext.exe  ./custom-api-ext
 go build -trimpath "-ldflags=-s -w" -o dist/agent-hook.exe  ./agent-hook
 ```
 
-两个参数都不是可省的：`-s -w` 去符号表与 DWARF（四个二进制 35.9MB → 25.3MB）；`-trimpath` 不把本机绝对路径与 `$GOPATH/pkg/mod` 烧进产物（实测不带时 gateway 里有 36 处项目路径与 31 处模块缓存路径，公开产物会泄露本机目录）。
+`-s -w` 去符号表与 DWARF、`-trimpath` 去掉本机路径；两者都不是可省的：`-trimpath` 不把本机绝对路径与 `$GOPATH/pkg/mod` 烧进产物（实测不带时 gateway 里有 36 处项目路径与 31 处模块缓存路径，公开产物会泄露本机目录）。
 
-Go 单文件是静态链接整条依赖闭包，体积与「是不是纯 CLI」无关：带 `net/http` + TLS 的最小 CLI 就 7MB 起，gateway 再叠 systray、core 再叠 `//go:embed` 的 Web UI（104KB）；不依赖 `net/http` 的 `agent-hook` 只需 2.8MB——反向印证体积来自依赖图而非业务代码量。
+Go 单文件是静态链接整条依赖闭包，体积与「是不是纯 CLI」无关：带 `net/http` + TLS 的最小 CLI 就 7MB 起，gateway 再叠 systray、core 再叠 `//go:embed` 的 Web UI；不依赖 `net/http` 的 `agent-hook` 只需 2.8MB——反向印证体积来自依赖图而非业务代码量。
 
 ## 运行
 
@@ -98,7 +99,7 @@ ww3-core.exe   channels | models | usage --days 7 | chat
 wild-work3.exe status | models | chat
 ```
 
-core 另有两个影响运行态的开关（`serve` / `stdio` / `chat` 都认，且 `chat` 会透传给 spawn 出的 stdio 子进程）：
+core 另有两个影响运行态的开关（`serve` / `stdio` / `chat` 都认，且 `chat` 会透传给 spawn 出的 stdio IPC 子进程）：
 `--config <file>` 指定统一配置文件（缺省 `<data>/config.json`）、`--hooks none` 禁用全部拦截器（`id1,id2` = 只启用指定实例）。
 典型用途：需要**干净 core 实例**的内部请求（如滚动上下文管理器 EC 的压缩子进程）——否则压缩请求会再过一次
 ec hook 而递归触发压缩。

@@ -79,7 +79,16 @@
 * { box-sizing: border-box; margin: 0; padding: 0; }
 body { background: var(--bg); color: var(--text); font-family: -apple-system,"Segoe UI","Microsoft YaHei",sans-serif; font-size: 14px; transition: background .18s ease, color .18s ease; }
 /* 与旧版 wild-work 一致的面板宽度（960px），不再用更宽的 1280px */
-#app { max-width: 960px; margin: 0 auto; padding: 16px; }
+/* 内容页统一内容宽度（W3-79）。
+ *
+ * 背景：四个内容页各自写了不同的 max-width（core 960 / gateway 980 / chatgpt 1080 /
+ * agent 无限制），它们全部嵌在同一个宿主 iframe 里（ifrom 宽度 100% 一致），
+ * 于是切标签时面板宽度会跳变，观感像「有的面板没对齐」。
+ * 现统一 1080px（取原来的最大值），改这里时请一并改其它三处：
+ *   main/gateway/web/page.css、main/core/internal/api/web/style.css、
+ *   以及各插件的 UI 样式。
+ */
+#app { max-width: 1080px; margin: 0 auto; padding: 16px; }
 
 /* 顶栏 */
 .topbar { display: flex; align-items: center; gap: 20px; padding: 12px 16px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 16px; flex-wrap: wrap; }

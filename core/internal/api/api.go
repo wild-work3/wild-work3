@@ -1201,21 +1201,52 @@ func (s *Server) plugins(w http.ResponseWriter, r *http.Request) error {
 // Discover 后的内存事实（含 entry.json 解析出的 Exe/Args）。exe/args 是绝对路径/解释器参数，
 // 属于本机敏感信息，gateway 必须从 coreBase 直连本接口，不得经 /core 反代暴露给浏览器。
 func (s *Server) pluginWebSpecs(w http.ResponseWriter, r *http.Request) error {
+	// 代理下发（W3-80）：插件面板同样是插件进程，它读取上游（会话列表/历史）
+	// 就必须与对话一样走同一个出口。早前 serve 只拿到 --data/--listen，
+	// 拿不到 core 的代理配置 —— 后果是「对话正常（core 下发 channel_config），
+	// 但面板拉会话列表直连超时」。这里把代理以环境变量形式下发，
+	// gateway 原样传给 serve 子进程；插件自己决定是否使用（W3-73 定案 2）。
+	env := s.proxyEnv()
 	out := make([]map[string]any, 0, len(s.RT.Plugins()))
 	for _, p := range s.RT.Plugins() {
 		if !p.Met.UI.HasAny() {
 			continue
 		}
-		out = append(out, map[string]any{
+		item := map[string]any{
 			"id":      p.Met.ID,
 			"version": p.Met.Version,
 			"ui":      p.Met.UI,
 			"exe":     p.Exe,
 			"args":    p.Args,
-		})
+		}
+		if len(env) > 0 {
+			item["env"] = env
+		}
+		out = append(out, item)
 	}
 	writeJSON(w, out)
 	return nil
+}
+
+// proxyEnv 把生效的代理配置展开成环境变量（未启用/未配置时返回 nil）。
+//
+// 用环境变量而不是 --proxy 开关：
+//   - 各插件 serve 命令的开关集不统一（有的只认 --data/--listen），加开关就要改 19 个插件；
+//   - HTTPS_PROXY/HTTP_PROXY 是**语言无关**的惯例，Go/Python/Node/Rust 的 HTTP 栈都默认认它
+//     （Go 的 http.ProxyFromEnvironment 就是它），插件不去主动读也能生效。
+//   - 插件若已自己配了 config 里的 proxy，优先级仍由它自己决定（下发即完成义务，W3-73）。
+func (s *Server) proxyEnv() map[string]string {
+	cfg := s.Store.Get()
+	proxy := strings.TrimSpace(cfg.Proxy)
+	if !cfg.ProxyEnabled || proxy == "" {
+		return nil
+	}
+	return map[string]string{
+		"HTTPS_PROXY": proxy,
+		"HTTP_PROXY":  proxy,
+		"https_proxy": proxy,
+		"http_proxy":  proxy,
+	}
 }
 
 // coreUISlots 返回 core 作为 UI 组件上报的标签（gateway 宿主据此渲染导航）。

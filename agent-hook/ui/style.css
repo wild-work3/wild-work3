@@ -16,10 +16,14 @@ html[data-mode="light"] {
 }
 * { box-sizing: border-box; }
 body {
-  margin: 0; padding: 18px 20px 40px;
+  margin: 0;
   background: var(--bg); color: var(--fg);
   font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
 }
+/* 内容页统一宽度 1080px（W3-79）：与 core / gateway / chatgpt 内容页一致。
+   之前本页直接铺在 body 上（左右撑满），而其它页都有居中限宽，
+   结果是「Agent 工具」面板比旁边几个宽一截。改这里时四处同改。 */
+.page { max-width: 1080px; margin: 0 auto; padding: 18px 20px 40px; }
 code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
 [hidden] { display: none !important; }
 

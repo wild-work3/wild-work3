@@ -96,3 +96,43 @@ func TestUninstalledPluginHiddenFromChannelAndAccountViews(t *testing.T) {
 		t.Fatal("reinstall did not restore views")
 	}
 }
+
+// TestChannelsViewFreeFlag 锁住 W3-78：渠道视图把插件声明的「开箱即用免费通道」标成 free，
+// 前端据此不出「＋ 添加」按钮。两条路径都要认出：按当前 ID、按预置印记 DefaultID（改名后）。
+func TestChannelsViewFreeFlag(t *testing.T) {
+	st, err := config.OpenFile(filepath.Join(t.TempDir(), "config.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Update(func(c *config.Config) error {
+		c.Channels = append(c.Channels,
+			&config.ChannelConfig{ID: "chatgpt", PluginID: "chatgpt", Enabled: true},
+			&config.ChannelConfig{ID: "chatgpt-anon", PluginID: "chatgpt", Enabled: true, DefaultID: "chatgpt-anon"},
+			// 用户把内建匿名渠道改名成 myanon：ID 不再是 chatgpt-anon，但印记还在，仍应标 free
+			// （否则改名后会凭空冒出一个「＋ 添加」按钮，暗示用户可以再加一个匿名通道）。
+			&config.ChannelConfig{ID: "myanon", PluginID: "chatgpt", Enabled: true, DefaultID: "chatgpt-anon"},
+		)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rt := runtime.New(t.TempDir(), t.TempDir())
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "chatgpt", DefaultChannels: []meta.DefaultChannel{
+		{ID: "chatgpt", Name: "ChatGPT"},
+		{ID: "chatgpt-anon", Name: "ChatGPT 匿名", Free: true},
+	}}})
+	s := &Server{Store: st, RT: rt, Pool: pool.New(time.Second, time.Second)}
+	got := map[string]bool{}
+	for _, v := range s.channelsView() {
+		got[v.ChannelID] = v.Free
+	}
+	if got["chatgpt"] {
+		t.Fatal("登录渠道不该标 free（它需要用户粘贴凭据）")
+	}
+	if !got["chatgpt-anon"] {
+		t.Fatal("chatgpt-anon 应标 free（ID 命中）")
+	}
+	if !got["myanon"] {
+		t.Fatal("改名后的 myanon 应仍标 free（靠 DefaultID 印记认出）")
+	}
+}

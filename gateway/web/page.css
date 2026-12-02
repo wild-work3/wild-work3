@@ -49,7 +49,10 @@
 * { box-sizing: border-box; }
 /* body 不能用 transparent：iframe 的画布默认是白色，暗色主题下外圈会露白（W3-61 反馈 #4） */
 body { margin: 0; padding: 18px 20px 24px; background: var(--bg); color: var(--text); font: 14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif; }
-.page { max-width: 980px; margin: 0 auto; }
+/* 内容页统一内容宽度 1080px（W3-79）：与 core/插件内容页保持一致，
+   否则切标签时面板宽度跳变。四处同改：本文件、main/core/internal/api/web/style.css、
+   chatgpt-cli 与 agent-hook 的 UI 样式。 */
+.page { max-width: 1080px; margin: 0 auto; }
 h1 { font-size: 17px; margin: 0 0 14px; }
 .settings-group h2 { margin: 0 0 10px; font-size: 14px; font-weight: 600; color: var(--text); }
 .settings-status { min-height: 20px; margin: 4px 0; color: var(--muted); font-size: 12px; }

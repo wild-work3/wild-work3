@@ -22,11 +22,14 @@ type uiRT struct {
 
 // pluginWebSpecs 是 core /api/plugins/web 的一条快照（exe/args 只经回环，不给浏览器）。
 type pluginWebSpecs struct {
-	ID      string   `json:"id"`
-	Version string   `json:"version"`
-	UI      *meta.UI `json:"ui"`
-	Exe     string   `json:"exe"`
-	Args    []string `json:"args"`
+	ID      string            `json:"id"`
+	Version string            `json:"version"`
+	UI      *meta.UI          `json:"ui"`
+	Exe     string            `json:"exe"`
+	Args    []string          `json:"args"`
+	// Env 是 core 下发的额外环境变量（目前只有代理，W3-80）。
+	// 面板拉上游（会话列表/历史）必须与对话走同一个出口。
+	Env map[string]string `json:"env,omitempty"`
 }
 
 // refreshPluginWeb 从 core 拉最新插件 Web 快照并同步给 webproc 管理器。
@@ -56,7 +59,7 @@ func (u *uiRT) refreshPluginWeb() error {
 		if s.UI == nil || !s.UI.HasAny() {
 			continue
 		}
-		pls = append(pls, webproc.Plugin{ID: s.ID, Version: s.Version, UI: s.UI, Exe: s.Exe, Args: s.Args})
+		pls = append(pls, webproc.Plugin{ID: s.ID, Version: s.Version, UI: s.UI, Exe: s.Exe, Args: s.Args, Env: s.Env})
 	}
 	u.wpm.Sync(pls)
 	return nil

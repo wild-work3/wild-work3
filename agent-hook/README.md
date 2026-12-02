@@ -1,9 +1,9 @@
 # agent-hook（官方拦截器样板）
 
-`manifest.id = agent`，类型为 `hook`。**一个插件承担两件事**（W3-69：原 `loopguard-hook` 已整体合并进来，不再有独立插件）：
+`manifest.id = agent`，注册到 `hook` / `dashboard` / `tool` 三个插槽（插件无 `kind` 分类）。**一个插件承担两件事**（W3-69：原 `loopguard-hook` 已整体合并进来，不再有独立插件）：
 
 1. **思考链死循环守卫**：在归一化事件流里检测重复与空转，命中后返回 `reasoning_loop` 错误；终止事件由 core 统一发出，不伪造成功结束。
-2. **工具总线仪表盘**（`manifest.ui.main = [{id:"agent", title:"Agent 工具"}]`）：主面板上的一个标签，内容是**工具开关**与**调用台账**。它本身也声明了一个工具 `check-text`（→ 控制面方法 `guard.check`，纯离线判定）。
+2. **工具总线仪表盘**（`manifest.ui.main = [{id:"agent", title:"插件工具管理"}]`）：主面板上的一个标签，内容是**工具开关**与**调用台账**。它本身也声明了一个工具 `check-text`（→ 控制面方法 `guard.check`，纯离线判定）。
 
 core 为每次对话按需拉起独立进程，插件只通过 stdio 的 `hook.stream` 双向流通信；**不依赖**任何渠道插件。UI 走 `serve` 命令（回环 HTTP，由 gateway 反代 `/ext/agent/*`）。
 
@@ -16,7 +16,7 @@ bash build.sh                          # 构建主仓四个可执行文件，插
 go build -o dist/agent-hook.exe ./agent-hook           # Windows 上只构建本插件
 ```
 
-只构建本插件无需检出其他独立插件仓。`--zip` 打包由主仓 `build.sh` 完成；运行时 core 使用一次性 `call --data <dir>` 进程，`stdio` 仅用于调试。可通过 `dist/agent-hook.exe --help` 查看全部命令与开关，`guard --help` 查看离线判定用法；离线守卫检测不需要真实上游请求。
+只构建本插件无需检出其他独立插件仓。`--zip` 打包由主仓 `build.sh` 完成；运行时 core 使用一次性 `call --data <dir>` 进程（`call` 是唯一运行形态，`stdio` 已于 W3-65 删除）。可通过 `dist/agent-hook.exe --help` 查看全部命令与开关，`guard --help` 查看离线判定用法；离线守卫检测不需要真实上游请求。
 
 ## 相关仓库
 

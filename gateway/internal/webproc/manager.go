@@ -38,6 +38,10 @@ type Plugin struct {
 	UI      *meta.UI
 	Exe     string   // 可执行文件绝对路径
 	Args    []string // entry.json 的 args 前缀（单 exe 插件为空）
+	// Env 是 core 下发的额外环境变量（目前只有代理，W3-80）。
+	// serve 进程拉上游（会话列表/历史）必须走与对话相同的出口，
+	// 而它只拿到 --data/--listen，拿不到 core 的代理配置。
+	Env map[string]string
 }
 
 // HasUI 报告是否声明了任意 UI slot。
@@ -234,6 +238,18 @@ func (m *Manager) start(id string, gen int64) {
 
 	cmd := exec.Command(pl.Exe, append(append([]string{}, pl.Args...), "serve", "--data", m.dataDir, "--listen", "127.0.0.1:0")...)
 	cmd.Env = append(os.Environ(), "WW3_DATA="+m.dataDir)
+	// core 下发的额外环境变量（代理）：插件面板拉上游要用同一个出口（W3-80）。
+	// 用 MAP 遍历顺序不稳定，但不影响语义（都是独立键值）；保险起见按 key 排序。
+	if len(pl.Env) > 0 {
+		keys := make([]string, 0, len(pl.Env))
+		for k := range pl.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			cmd.Env = append(cmd.Env, k+"="+pl.Env[k])
+		}
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		m.finishStart(id, gen, "", err)

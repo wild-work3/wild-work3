@@ -591,7 +591,8 @@ function createDetailOverlay() {
 
 // 渠道入口按钮：普通渠道一个按钮；声明 multi_channels 的插件（自定义模型）一个「实例列表」入口。
 // 渠道实例由插件自动声明/用户自建，core 不保留独立的渠道管理页（W3-43/W3-44）。
-let channelButtons = [];      // 普通渠道实例（已启用）
+let channelButtons = [];      // 普通渠道实例（已启用，**不含开箱即用的免费通道**）
+let freeChannelIds = new Set(); // 插件声明 free 的渠道实例 ID（W3-78）：不提供「＋ 添加」按钮
 let providerPlugins = [];     // 实例由用户自建的插件
 async function loadChannelButtons() {
   const [chans, plugs] = await Promise.all([api('/core/channels'), api('/core/plugins')]);
@@ -601,7 +602,10 @@ async function loadChannelButtons() {
   state.providerIds = chans.filter((c) => multi.has(c.plugin_id)).map((c) => c.channel_id).sort();
   state.channelNames = Object.fromEntries(chans.map((c) => [c.channel_id, c.display_name || c.channel_id]));
   state.pluginSchema = Object.fromEntries((plugs || []).map((p) => [p.plugin_id, p.config_schema || null]));
-  channelButtons = chans.filter((c) => !multi.has(c.plugin_id) && c.enabled);
+  // 开箱即用的免费通道（W3-78：chatgpt-anon / kilo / oczen 这类）：装上插件就能用，
+  // **不需要「＋ 添加账号」**，所以从按钮列表里剔除——按钮存在本身就暗示「你得添加点什么」。
+  freeChannelIds = new Set(chans.filter((c) => c.free).map((c) => c.channel_id));
+  channelButtons = chans.filter((c) => !multi.has(c.plugin_id) && c.enabled && !freeChannelIds.has(c.channel_id));
   const btns = channelButtons.slice().sort((a, b) => chOrder(a.channel_id, b.channel_id)).map((c) => {
     const color = chColor(c.channel_id);
     return `<button class="btn primary alt" style="background:${color};border-color:${color}" data-add-channel="${esc(c.channel_id)}" title="${esc(c.display_name || c.channel_id)}">＋ ${esc(c.display_name || c.channel_id)}</button>`;
@@ -1851,6 +1855,20 @@ function schedulePoll(ms) {
   lc.timer = setInterval(() => loginPoll().catch(() => {}), Math.max(1000, ms));
 }
 
+// loginDone 登录成功后的统一收尾：提示 + 关弹层 + 刷新数据。
+//
+// 三处入口（form 型 finish 同步返回、轮询到 success、none 型 begin 即成功）
+// 必须都走这里：否则会出现「一个入口关弹层、另一个入口弹层停在 success」的不一致，
+// 用户会以为没成功而反复点提交。
+function loginDone(nick) {
+  if (lc.timer) { clearInterval(lc.timer); lc.timer = null; }
+  lc.terminal = true;
+  toast(nick ? `登录成功：${nick}` : '登录成功', 'ok');
+  loginOv.classList.add('hidden');
+  loadAccounts();
+  loadChannels();
+}
+
 async function loginPoll() {
   if (!lc.flow || lc.terminal) return;
   const st = await api('/core/auth/status', { method: 'POST', body: JSON.stringify({ flow_id: lc.flow }) });
@@ -1862,7 +1880,8 @@ async function loginPoll() {
     if (lc.timer) { clearInterval(lc.timer); lc.timer = null; }
     $$('#loSubmit').hidden = true;
     $$('#loStart').hidden = st.state === 'success';
-    if (st.state === 'success') { loadAccounts(); loadChannels(); }
+    // 成功：直接走统一收尾（toast + 关弹层），不把用户留在「状态：success」的弹层里
+    if (st.state === 'success') { loginDone(st.account && (st.account.nickname || st.account.uid)); return; }
     if (st.error) loginStatus(`<div class="ov-tip danger">${st.error.message || st.error.kind}</div>`);
   }
 }
@@ -1879,12 +1898,16 @@ async function loginFinish() {
     if (Object.keys(filled).length > 0) body.values = filled;
   }
   if (!body.callback_url && !body.values) { toast('请先填写表单或粘贴回调地址', 'warn'); return; }
+  const btn = $$('#loSubmit');
+  if (btn) btn.disabled = true;   // 防连点：验活要出网，连点会并发多个 flow
   try {
     const st = await api('/core/auth/finish', { method: 'POST', body: JSON.stringify(body) });
-    if (st.state === 'success') { lc.terminal = true; if (lc.timer) { clearInterval(lc.timer); lc.timer = null; } loadAccounts(); loadChannels(); }
+    // 成功：toast + 关弹层（用户要求：不要停在弹层里让人以为还没成）
+    if (st.state === 'success') { loginDone(st.account && (st.account.nickname || st.account.uid)); return; }
     if (st.error) loginStatus(`<div class="ov-tip danger">${st.error.message || st.error.kind}</div>`);
     else loginStatus(`<div class="ov-tip">状态：${st.state}${st.hint ? ' — ' + st.hint : ''}</div>`);
   } catch (err) { toast('提交失败：' + err.message, 'err'); }
+  finally { if (btn) btn.disabled = false; }
 }
 
 $$('#loStart').addEventListener('click', loginBegin);
