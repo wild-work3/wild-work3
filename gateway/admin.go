@@ -263,6 +263,7 @@ func gwStateView(cfg *gwConfig, listen string) map[string]any {
 		"admin_password_set": c.AdminPass != "",
 		"autostart":          autostartEnabled(),
 		"trace":              c.Trace,
+		"debug":              c.Debug,
 	}
 }
 
@@ -298,6 +299,7 @@ func gwConfigHandler(cfg *gwConfig, onSaved func()) http.HandlerFunc {
 				AdminPassword *string `json:"admin_password"`
 				Autostart     *bool   `json:"autostart"`
 				Trace         *bool   `json:"trace"`
+				Debug         *bool   `json:"debug"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				jsonErr(w, http.StatusBadRequest, err.Error())
@@ -319,7 +321,11 @@ func gwConfigHandler(cfg *gwConfig, onSaved func()) http.HandlerFunc {
 				}
 				if body.Trace != nil {
 					c.Trace = *body.Trace
-					msgParts = append(msgParts, "调试模式（重启 gateway 后生效）")
+					msgParts = append(msgParts, "调试落盘（重启 gateway 后生效）")
+				}
+				if body.Debug != nil {
+					c.Debug = *body.Debug
+					msgParts = append(msgParts, "调试日志（重启 gateway 后生效）")
 				}
 			}); err != nil {
 				jsonErr(w, http.StatusInternalServerError, err.Error())

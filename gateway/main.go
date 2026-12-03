@@ -32,7 +32,7 @@ import (
 	"wild-work3/main/rules/ruleset"
 )
 
-const gatewayVersion = "0.9.1"
+const gatewayVersion = "0.9.2"
 
 // protocolVersion 当前 IPC 协议版本（版本门比较基准，与 main/protocol 保持一致）。
 const protocolVersion = 1
@@ -143,9 +143,12 @@ func main() {
 	// 先建配置存储，再算监听与 core 地址：W3-37 定案 2 把「core 听哪里」的决定权交给 gateway，
 	// gateway 不再读 core 的配置段（原 readCoreBase/listenOf 已删，顺带消掉「gateway 必须抢先迁移 core 段」的时序 hack）。
 	cfgStore := newGWConfig(data) // 可热更新的 gateway 配置（管理口令/API Key/监听/core_listen）
-	// trace 由启动快照决定；PUT 仅持久化，重启后才会传给 core/plugin。
+	// trace / debug 由启动快照决定；PUT 仅持久化，重启后才会传给 core/plugin（W3-59/W3-84）。
 	if cfgStore.Get().Trace {
 		cli.SetTrace(true)
+	}
+	if cfgStore.Get().Debug {
+		cli.SetDebug(true)
 	}
 
 	// 监听地址：命令行 > 配置文件 > 默认
@@ -563,7 +566,8 @@ type gatewayConfig struct {
 	APIKey     string `json:"api_key"`
 	AdminPass  string `json:"admin_password"`
 	CoreListen string `json:"core_listen,omitempty"` // core 管理面监听（缺省 = 对外端口 +1）
-	Trace      bool   `json:"trace"`                 // 调试落盘；修改后重启 gateway 才生效
+	Trace      bool   `json:"trace"`                 // 调试落盘（完整报文）；修改后重启 gateway 才生效
+	Debug      bool   `json:"debug"`                 // 调试日志级别（不含报文，可长期开）；重启后生效，全链透传
 
 	// 分发与更新（W3-48 v2）：注册表仓 / 分支 / 代理 / 缓存时长。
 	// 一律「CLI > env > 本段 > 内置默认」，且 CLI/env 不落盘。

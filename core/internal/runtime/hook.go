@@ -452,6 +452,6 @@ func (m *Manager) spec(p *Plugin) plugin.Spec {
 	return plugin.Spec{
 		Exe:  p.Exe,
 		Args: append(append([]string{}, p.Args...), plugin.ModeCall, "--data", dir),
-		Env:  append([]string{"WW3_DATA=" + dir}, traceEnv()...),
+		Env:  append([]string{"WW3_DATA=" + dir}, debugEnv()...),
 	}
 }

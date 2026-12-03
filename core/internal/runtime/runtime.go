@@ -450,8 +450,9 @@ func head(b []byte, n int) string {
 // isExecutable 判定是否可当作入口。
 //
 // 两道判据（任一命中即可，**不依赖交付物词干**）：
-//  ① 文件头是可执行体魔数：PE(MZ)/ELF/Mach-O/shebang；
-//  ② 扩展名是 shell 脚本（.bat/.cmd/.sh）——脚本正文是文本，无法按魔数识别，只能认扩展名。
+//
+//	① 文件头是可执行体魔数：PE(MZ)/ELF/Mach-O/shebang；
+//	② 扩展名是 shell 脚本（.bat/.cmd/.sh）——脚本正文是文本，无法按魔数识别，只能认扩展名。
 //
 // 这样 `kilo-1.0.1-linux-amd64` 这种带点但实为 ELF 的发布资产能被正确识别，
 // 而 .json/.md/LICENSE 这类纯文本两头都不命中（无需维护黑名单）。
@@ -578,19 +579,24 @@ func (m *Manager) call(ctx context.Context, group, pluginID, method string, para
 		// 不传则退回 exe 目录，而 exe 在版本目录里，升级一次凭据就“消失”。
 		// Args 前缀来自 entry.json（多文件/解释器插件），后面才是子命令与 --data。
 		Args: append(append([]string{}, p.Args...), plugin.ModeCall, "--data", m.PluginDataDir(pluginID)),
-		Env:  append([]string{"WW3_DATA=" + m.PluginDataDir(pluginID)}, traceEnv()...),
+		Env:  append([]string{"WW3_DATA=" + m.PluginDataDir(pluginID)}, debugEnv()...),
 	}, method, params, cb)
 }
 
-// traceEnv 把「本进程开启了请求/响应落盘」显式传给插件子进程（W3-59）。
+// debugEnv 把全组件通用调试开关显式传给插件子进程（W3-59 / W3-84）。
 //
 // 环境变量本来就会被 exec 继承，但显式再塞一次成本为零，且不受调用方自定义
-// Env 覆盖的影响——`--trace` 是契约级调试开关，要求一次开启、全链生效。
-func traceEnv() []string {
+// Env 覆盖的影响——`--trace` / `--debug` 是契约级调试开关，要求一次开启、全链生效。
+// 两者独立：trace 落完整报文，debug 只提日志级别。
+func debugEnv() []string {
+	var out []string
 	if cli.TraceEnabled() {
-		return []string{"WW3_TRACE=1"}
+		out = append(out, "WW3_TRACE=1")
 	}
-	return nil
+	if cli.DebugEnabled() {
+		out = append(out, "WW3_DEBUG=1")
+	}
+	return out
 }
 
 // gapBefore 若距上次调用不足 BatchGap 则等待（可被 ctx 取消）。key 是分组键（渠道实例 ID）。

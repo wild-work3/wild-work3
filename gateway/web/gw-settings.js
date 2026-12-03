@@ -36,7 +36,7 @@ function snapshot() {
   if (!host) throw new Error('请填写监听主机');
   const port = Number($$('#setPort').value);
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('端口必须在 1 到 65535 之间');
-  const body = { listen: `${host}:${port}`, api_key: $$('#setApiKey').value, autostart: $$('#setAutostart').checked, trace: $$('#setTrace').checked };
+  const body = { listen: `${host}:${port}`, api_key: $$('#setApiKey').value, autostart: $$('#setAutostart').checked, trace: $$('#setTrace').checked, debug: $$('#setDebug').checked };
   const ap = $$('#setAdminPass').value;
   if (ap && !ap.startsWith('***')) body.admin_password = ap;
   return body;
@@ -100,6 +100,7 @@ async function load() {
     $$('#setAdminPass').placeholder = adminSet ? '已设置（留空则不修改）' : '未设置（面板免登录）';
     $$('#setAutostart').checked = !!g.autostart;
     $$('#setTrace').checked = !!g.trace;
+    $$('#setDebug').checked = !!g.debug;
     updateListenRisk();
     savedBody = JSON.stringify(snapshot());
     loaded = true;
@@ -113,7 +114,7 @@ $$('#setHost').addEventListener('change', () => {
 $$('#setHostCustom').addEventListener('input', updateListenRisk);
 $$('#setAdminPass').addEventListener('input', updateListenRisk);
 for (const id of ['setHostCustom', 'setPort', 'setApiKey', 'setAdminPass']) $$('#' + id).addEventListener('blur', changed);
-for (const id of ['setAutostart', 'setTrace']) $$('#' + id).addEventListener('change', changed);
+for (const id of ['setAutostart', 'setTrace', 'setDebug']) $$('#' + id).addEventListener('change', changed);
 $$('#toggleApiKey').addEventListener('click', async () => {
   const input = $$('#setApiKey');
   const visible = input.type === 'password';
