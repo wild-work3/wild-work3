@@ -24,15 +24,17 @@ import (
 // ToolView 是 /api/tools 列表项（供 agent-hook 设置页与 gateway 对表）。Enabled 是**有效开关**：
 // 显式配置（core.tools）优先，缺键回落 manifest 的 default_enabled（默认关）。
 type ToolView struct {
-	PluginID       string          `json:"plugin_id"`
-	ToolID         string          `json:"tool_id"`
-	Description    string          `json:"description"`
-	Params         json.RawMessage `json:"params,omitempty"`
-	Method         string          `json:"method"`           // 实际调用的控制面方法（展示/审计用）
-	Output         string          `json:"output,omitempty"` // json | text（空 = json）
-	TimeoutSeconds int             `json:"timeout_seconds,omitempty"`
-	DefaultEnabled bool            `json:"default_enabled"`
-	Enabled        bool            `json:"enabled"`
+	PluginID        string          `json:"plugin_id"`
+	ToolID          string          `json:"tool_id"`
+	Description     string          `json:"description"`
+	Params          json.RawMessage `json:"params,omitempty"`
+	Method          string          `json:"method"`           // 实际调用的控制面方法（展示/审计用）
+	Output          string          `json:"output,omitempty"` // json | text（空 = json）
+	TimeoutSeconds  int             `json:"timeout_seconds,omitempty"`
+	DefaultEnabled  bool            `json:"default_enabled"` // 旧客户端兼容
+	EnablePolicy    string          `json:"enable_policy"`
+	Enabled         bool            `json:"enabled"`
+	AccountRequired bool            `json:"account_required,omitempty"`
 }
 
 // toolsView 聚合所有已安装插件 manifest.tools 与 config.Tools 的启用状态。
@@ -43,15 +45,16 @@ func (s *Server) toolsView() []ToolView {
 	out := make([]ToolView, 0)
 	for _, p := range s.RT.Plugins() {
 		for _, t := range p.Met.Tools {
-			on := t.DefaultEnabled
-			if v, ok := enabled[p.Met.ID+"/"+t.ID]; ok {
+			policy := t.EffectiveEnablePolicy()
+			on := policy != meta.ToolRequiredDefaultOff
+			if v, ok := enabled[p.Met.ID+"/"+t.ID]; ok && policy != meta.ToolRequired {
 				on = v
 			}
 			out = append(out, ToolView{
 				PluginID: p.Met.ID, ToolID: t.ID, Description: t.Description,
 				Params: t.Params, Method: t.Method, Output: t.Output,
 				TimeoutSeconds: t.TimeoutSeconds,
-				DefaultEnabled: t.DefaultEnabled, Enabled: on,
+				DefaultEnabled: t.DefaultEnabled, EnablePolicy: policy, Enabled: on, AccountRequired: t.AccountRequired,
 			})
 		}
 	}
@@ -92,15 +95,18 @@ func (s *Server) toolsConfig(w http.ResponseWriter, r *http.Request) error {
 	if pl == nil {
 		return errf("插件未安装: %s", req.PluginID)
 	}
-	exists := false
-	for _, t := range pl.Met.Tools {
-		if t.ID == req.ToolID {
-			exists = true
+	var tool *meta.Tool
+	for i := range pl.Met.Tools {
+		if pl.Met.Tools[i].ID == req.ToolID {
+			tool = &pl.Met.Tools[i]
 			break
 		}
 	}
-	if !exists {
+	if tool == nil {
 		return errf("插件 %s 未声明工具 %s", req.PluginID, req.ToolID)
+	}
+	if tool.EffectiveEnablePolicy() == meta.ToolRequired && !req.Enabled {
+		return errf("工具 %s/%s 为 required，不可关闭", req.PluginID, req.ToolID)
 	}
 	if err := s.Store.Update(func(c *config.Config) error {
 		if c.Tools == nil {
@@ -117,15 +123,14 @@ func (s *Server) toolsConfig(w http.ResponseWriter, r *http.Request) error {
 
 // ToolExec 执行一个插件工具（RR，非流式）。返回插件回写的 result 原始 JSON；错误走 abilityErr。
 //
-// 安全要点：工具是**插件级**（非渠道实例级），不注入 channel_config/uid——只暴露自包含的
-// 控制面方法；需要渠道配置的能力不该被声明成工具（那属于标准能力 systemone/images）。
+// 账号型工具绑定渠道实例，由 core 注入配置和插件侧 uid；非账号工具不改参数。
 //
 // 执行只有一条路径：method 必须在 capabilities.control 里，然后 `RT.Call`——
 // 于是并发配额、BatchGap、超时、errkind 分类、trace 全部自动继承。
 //
 // 每次调用（含失败）都写一条台账到 `<stats>/tool@<day>.jsonl`（W3-66 §9）；
 // 只记字节数与摘要，不落 params/result 原文（里面可能有用户数据）。
-func (s *Server) ToolExec(ctx context.Context, pluginID, toolID string, params json.RawMessage) (json.RawMessage, error) {
+func (s *Server) ToolExec(ctx context.Context, pluginID, toolID string, params json.RawMessage, channelIDs ...string) (json.RawMessage, error) {
 	start := time.Now()
 	rec := stat.ToolRecord{PluginID: pluginID, ToolID: toolID, ParamsLen: len(params), Source: "api"}
 	record := func(ok bool, method, kind, msg string, resLen int) {
@@ -153,8 +158,9 @@ func (s *Server) ToolExec(ctx context.Context, pluginID, toolID string, params j
 		return nil, &abilityErr{code: http.StatusNotFound, kind: errkind.NotFound, scope: errkind.ScopeChannel, msg: fmt.Sprintf("插件 %s 未声明工具 %s", pluginID, toolID)}
 	}
 	// 有效开关：显式配置优先，缺键回落 default_enabled（默认关）
-	on := t.DefaultEnabled
-	if v, ok := s.Store.Get().Tools[pluginID+"/"+toolID]; ok {
+	policy := t.EffectiveEnablePolicy()
+	on := policy != meta.ToolRequiredDefaultOff
+	if v, ok := s.Store.Get().Tools[pluginID+"/"+toolID]; ok && policy != meta.ToolRequired {
 		on = v
 	}
 	if !on {
@@ -168,6 +174,51 @@ func (s *Server) ToolExec(ctx context.Context, pluginID, toolID string, params j
 			record(false, t.Method, errkind.BadParams, "params 不是合法 JSON 对象", 0)
 			return nil, &abilityErr{code: http.StatusBadRequest, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "params 不是合法 JSON 对象: " + err.Error()}
 		}
+	}
+	if t.AccountRequired {
+		channelID := ""
+		if len(channelIDs) > 0 {
+			channelID = channelIDs[0]
+		}
+		cfg := s.Store.Get()
+		var channels []*config.ChannelConfig
+		for _, ch := range cfg.Channels {
+			if ch.PluginID == pluginID && ch.Enabled {
+				channels = append(channels, ch)
+			}
+		}
+		if channelID == "" && len(channels) == 1 {
+			channelID = channels[0].ID
+		}
+		if channelID == "" {
+			return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "账号工具需要 channel_id（多渠道时不可推断）"}
+		}
+		ch := s.Store.Channel(channelID)
+		if ch == nil || ch.PluginID != pluginID || !ch.Enabled {
+			return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "channel_id 不属于该插件的可用渠道: " + channelID}
+		}
+		acct := s.Pool.PickRecent(channelID)
+		if acct == nil {
+			return nil, &abilityErr{code: 404, kind: errkind.NotFound, scope: errkind.ScopeChannel, msg: "渠道没有可用账号: " + channelID}
+		}
+		remote := acct.UID
+		for _, a := range cfg.Accounts {
+			if a.UID == acct.UID {
+				remote = orDefault(a.RemoteUID, a.UID)
+				break
+			}
+		}
+		if pm == nil {
+			pm = map[string]any{}
+		}
+		pm["uid"] = remote
+		pm["config"] = s.chCfg(ch)
+		// Only successful calls update recency, never attempted selections.
+		defer func() {
+			if rec.OK {
+				s.Pool.NoteSuccess(acct.UID, channelID)
+			}
+		}()
 	}
 	// 超时：工具声明优先，缺省用控制面默认（30s）；非对话量级。
 	timeout := time.Duration(t.TimeoutSeconds) * time.Second

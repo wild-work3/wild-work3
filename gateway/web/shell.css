@@ -84,6 +84,8 @@ body {
 }
 .mtab:hover { color: var(--text); background: var(--panel2); }
 .mtab.active { color: var(--primary); background: var(--bg); font-weight: 600; }
+.mtab.loading-tab { margin-left: auto; color: var(--muted); cursor: default; }
+.mtab.loading-tab:hover { color: var(--muted); background: none; }
 
 /* iframe 容器 */
 .frame-wrap { position: relative; flex: 1 1 auto; overflow: hidden; background: var(--bg); }

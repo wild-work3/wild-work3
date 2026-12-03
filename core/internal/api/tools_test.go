@@ -27,10 +27,11 @@ func newToolsServer(t *testing.T) *Server {
 	}
 	rt := runtime.New(t.TempDir(), t.TempDir())
 	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "glm", Tools: []meta.Tool{
-		{ID: "image", Description: "生图", Method: "images.generate"},
+		{ID: "image", Description: "生图", Method: "images.generate", EnablePolicy: meta.ToolRequiredDefaultOff},
+		{ID: "must", Description: "必需", Method: "accounts.list", EnablePolicy: meta.ToolRequired},
 		{ID: "conv-list", Description: "列会话", Method: "accounts.list", DefaultEnabled: true},
 	}}})
-	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "agent", }})
+	rt.Register(&runtime.Plugin{Met: meta.Manifest{ID: "agent"}})
 	return &Server{Store: st, RT: rt, Pool: pool.New(time.Second, time.Second)}
 }
 
@@ -38,8 +39,8 @@ func newToolsServer(t *testing.T) *Server {
 func TestToolsView(t *testing.T) {
 	s := newToolsServer(t)
 	v := s.toolsView()
-	if len(v) != 2 {
-		t.Fatalf("工具数应为 2，实际 %d", len(v))
+	if len(v) != 3 {
+		t.Fatalf("工具数应为 3，实际 %d", len(v))
 	}
 	// 排序稳定：conv-list 在 image 之前
 	if v[0].ToolID != "conv-list" || v[1].ToolID != "image" {
@@ -49,8 +50,11 @@ func TestToolsView(t *testing.T) {
 	if !v[0].Enabled || v[0].DefaultEnabled != true {
 		t.Errorf("conv-list 应默认开: %+v", v[0])
 	}
-	if v[1].Enabled || v[1].DefaultEnabled {
+	if v[1].Enabled || v[1].EnablePolicy != meta.ToolRequiredDefaultOff {
 		t.Errorf("image 应默认关: %+v", v[1])
+	}
+	if !v[2].Enabled || v[2].EnablePolicy != meta.ToolRequired {
+		t.Errorf("required 应始终开启: %+v", v[2])
 	}
 	// method 透出（代替旧的 exec_kind：只有一个形态了，展示"实际调哪个方法"更有用）
 	if v[0].Method != "accounts.list" || v[1].Method != "images.generate" {
@@ -78,6 +82,19 @@ func TestToolsConfig(t *testing.T) {
 		t.Fatal("core.tools[\"glm/image\"] 未落盘")
 	}
 
+	// required 不允许关闭，且旧配置中 false 也不能覆盖。
+	badRequired := httptest.NewRequest(http.MethodPut, "/api/tools/config",
+		strings.NewReader(`{"plugin_id":"glm","tool_id":"must","enabled":false}`))
+	if err := s.toolsConfig(httptest.NewRecorder(), badRequired); err == nil || !strings.Contains(err.Error(), "不可关闭") {
+		t.Fatalf("required 应拒绝关闭: %v", err)
+	}
+	if err := s.Store.Update(func(c *config.Config) error { c.Tools["glm/must"] = false; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !s.toolsView()[2].Enabled {
+		t.Fatal("required 不应被旧配置关闭")
+	}
+
 	// 幽灵工具拒写
 	bad := httptest.NewRequest(http.MethodPut, "/api/tools/config",
 		strings.NewReader(`{"plugin_id":"glm","tool_id":"no-such","enabled":true}`))
@@ -103,12 +120,43 @@ func TestToolsHTTP(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatalf("响应不是数组: %v（body=%s）", err, rec.Body.String())
 	}
-	if len(out) != 2 {
-		t.Fatalf("应列 2 个工具，实际 %d", len(out))
+	if len(out) != 3 {
+		t.Fatalf("应列 3 个工具，实际 %d", len(out))
 	}
 }
 
 // ToolExec 的错误归类：kind 必须原样上抛（不得压成 client/502）。
+func TestAccountToolChannelSelection(t *testing.T) {
+	s := newToolsServer(t)
+	s.RT.Register(&runtime.Plugin{Met: meta.Manifest{ID: "acct", Capabilities: meta.Capabilities{Control: []string{"accounts.list"}}, Tools: []meta.Tool{{ID: "lookup", Description: "lookup", Method: "accounts.list", DefaultEnabled: true, AccountRequired: true}}}})
+	if err := s.Store.Update(func(c *config.Config) error {
+		c.Channels = []*config.ChannelConfig{{ID: "a", PluginID: "acct", Enabled: true}, {ID: "b", PluginID: "acct", Enabled: true}}
+		c.Accounts = []*config.Account{{UID: "one@a", RemoteUID: "one", ChannelID: "a"}, {UID: "two@a", RemoteUID: "two", ChannelID: "a"}}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s.Pool.Upsert(pool.Entry{UID: "one@a", ChannelID: "a"})
+	s.Pool.Upsert(pool.Entry{UID: "two@a", ChannelID: "a"})
+	if _, err := s.ToolExec(context.Background(), "acct", "lookup", nil); err == nil || !strings.Contains(err.Error(), "channel_id") {
+		t.Fatalf("ambiguous: %v", err)
+	}
+	if _, err := s.ToolExec(context.Background(), "acct", "lookup", nil, "other"); err == nil {
+		t.Fatal("foreign channel accepted")
+	}
+	if got := s.Pool.PickRecent("a").UID; got != "one@a" {
+		t.Fatal(got)
+	}
+	s.Pool.NoteSuccess("two@a", "a")
+	if got := s.Pool.PickRecent("a").UID; got != "two@a" {
+		t.Fatal(got)
+	}
+	s.Pool.Cooldown("two@a", "", pool.CoolDead)
+	if got := s.Pool.PickRecent("a").UID; got != "one@a" {
+		t.Fatal(got)
+	}
+}
+
 func TestToolExecKindPassthrough(t *testing.T) {
 	if got := errkind.Kind("session_dead"); got != errkind.SessionDead {
 		t.Fatalf("errkind 常量不一致: %q", got)

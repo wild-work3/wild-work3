@@ -48,8 +48,9 @@ type Pool struct {
 	errCool      time.Duration
 	errThreshold int
 	// sticky 粘性路由：渠道实例 ID -> 上次选中的账号（旧版 pickWithSticky 语义）
-	sticky map[string]*stickyEntry
-	now    func() time.Time
+	sticky      map[string]*stickyEntry
+	lastSuccess map[string]string // channel -> last successful model/tool account
+	now         func() time.Time
 	// path 状态文件（旧版 state.json）；空 = 不持久化（单测/CLI）
 	path string
 }
@@ -70,7 +71,7 @@ const DefaultStickyMaxReqs = 50
 // New 新建池（冷却时长）。
 func New(soft, hard time.Duration) *Pool {
 	return &Pool{entries: map[string]*Entry{}, soft: soft, hard: hard,
-		errCool: 10 * time.Minute, errThreshold: 3, sticky: map[string]*stickyEntry{}, now: time.Now}
+		errCool: 10 * time.Minute, errThreshold: 3, sticky: map[string]*stickyEntry{}, lastSuccess: map[string]string{}, now: time.Now}
 }
 
 // SetErrCooldown 设置「连续错误达阈值」的短冷却时长与阈值（≤0 保留默认）。
@@ -203,12 +204,35 @@ func (p *Pool) PickSticky(channelID, model string, exclude map[string]bool) *Ent
 	return e
 }
 
+// PickRecent 选最近真正成功的健康账号；没有记录时选 UID 最小的健康账号。
+func (p *Pool) PickRecent(channelID string) *Entry {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := p.now()
+	if e := p.entries[p.lastSuccess[channelID]]; e != nil && e.ChannelID == channelID && p.healthy(e, now) {
+		copy := *e
+		return &copy
+	}
+	var best *Entry
+	for _, e := range p.entries {
+		if e.ChannelID == channelID && p.healthy(e, now) && (best == nil || e.UID < best.UID) {
+			best = e
+		}
+	}
+	if best == nil {
+		return nil
+	}
+	copy := *best
+	return &copy
+}
+
 // NoteSuccess 成功一次：粘性请求计数 +1，并清零连续错误计数。
 func (p *Pool) NoteSuccess(uid string, channelID string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if e, ok := p.entries[uid]; ok {
+	if e, ok := p.entries[uid]; ok && e.ChannelID == channelID {
 		e.ErrCount = 0
+		p.lastSuccess[channelID] = uid
 	}
 	if st := p.sticky[channelID]; st != nil && st.uid == uid {
 		st.reqCount++
@@ -563,6 +587,10 @@ func (p *Pool) RenameChannel(oldID, newID string) {
 		next[uid] = e
 	}
 	p.entries = next
+	if uid := p.lastSuccess[oldID]; uid != "" {
+		delete(p.lastSuccess, oldID)
+		p.lastSuccess[newID] = renamingUID(uid, oldID, newID)
+	}
 	if st := p.sticky[oldID]; st != nil {
 		delete(p.sticky, oldID)
 		p.sticky[newID] = st

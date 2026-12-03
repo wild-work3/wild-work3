@@ -24,6 +24,27 @@ func TestValidToolID(t *testing.T) {
 	}
 }
 
+func TestToolEnablePolicy(t *testing.T) {
+	for _, tc := range []struct {
+		policy string
+		legacy bool
+		want   string
+	}{
+		{"", false, ToolRequiredDefaultOff}, {"", true, ToolRequiredDefaultOn},
+		{ToolRequired, false, ToolRequired}, {ToolRequiredDefaultOn, false, ToolRequiredDefaultOn},
+		{ToolRequiredDefaultOff, true, ToolRequiredDefaultOff},
+	} {
+		x := Tool{ID: "ab", Description: "d", Method: "m", EnablePolicy: tc.policy, DefaultEnabled: tc.legacy}
+		if err := x.Validate(); err != nil || x.EffectiveEnablePolicy() != tc.want {
+			t.Errorf("%+v: policy=%q err=%v", tc, x.EffectiveEnablePolicy(), err)
+		}
+	}
+	x := Tool{ID: "ab", Description: "d", Method: "m", EnablePolicy: "invalid"}
+	if err := x.Validate(); err == nil {
+		t.Fatal("未知策略必须拒绝")
+	}
+}
+
 func tool(id, method, output string) Tool {
 	return Tool{ID: id, Description: "desc", Method: method, Output: output}
 }

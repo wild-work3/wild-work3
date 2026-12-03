@@ -71,7 +71,7 @@ func Manifest() meta.Manifest {
 		// （不限于本插件），且名字与旁边的「插件管理」（装卸插件）要能区分——
 		// 前者管工具开关与调用台账，后者管插件装卸。
 		UI: &meta.UI{Main: []meta.Slot{{
-			ID: "agent", Title: "插件工具管理", Entry: "index.html",
+			ID: "agent", Title: "工具管理", Entry: "index.html",
 		}}},
 	}
 }

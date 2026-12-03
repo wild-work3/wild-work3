@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync/atomic"
 	"time"
 
 	"wild-work3/main/gateway/internal/webproc"
@@ -16,17 +17,18 @@ import (
 
 // uiRT 汇集 gateway 侧的插件 Web 运行时依赖。
 type uiRT struct {
-	wpm      *webproc.Manager
-	coreBase func() string // 动态取 core 管理面地址（重启后可能变）
+	wpm              *webproc.Manager
+	coreBase         func() string // 动态取 core 管理面地址（重启后可能变）
+	webSnapshotReady atomic.Bool   // 首次成功同步 core 插件 Web 快照后才为 true
 }
 
 // pluginWebSpecs 是 core /api/plugins/web 的一条快照（exe/args 只经回环，不给浏览器）。
 type pluginWebSpecs struct {
-	ID      string            `json:"id"`
-	Version string            `json:"version"`
-	UI      *meta.UI          `json:"ui"`
-	Exe     string            `json:"exe"`
-	Args    []string          `json:"args"`
+	ID      string   `json:"id"`
+	Version string   `json:"version"`
+	UI      *meta.UI `json:"ui"`
+	Exe     string   `json:"exe"`
+	Args    []string `json:"args"`
 	// Env 是 core 下发的额外环境变量（目前只有代理，W3-80）。
 	// 面板拉上游（会话列表/历史）必须与对话走同一个出口。
 	Env map[string]string `json:"env,omitempty"`
@@ -62,6 +64,7 @@ func (u *uiRT) refreshPluginWeb() error {
 		pls = append(pls, webproc.Plugin{ID: s.ID, Version: s.Version, UI: s.UI, Exe: s.Exe, Args: s.Args, Env: s.Env})
 	}
 	u.wpm.Sync(pls)
+	u.webSnapshotReady.Store(true)
 	return nil
 }
 
@@ -201,7 +204,7 @@ func (u *uiRT) uiLayoutHandler() http.HandlerFunc {
 		setOut := []slotView{}
 
 		// core（拉不到就降级为空，但 core 未就绪时其它标签也基本不可用）
-		cMain, cSet, _ := u.coreSlotSpecs()
+		cMain, cSet, coreErr := u.coreSlotSpecs()
 		for _, s := range cMain {
 			mainOut = append(mainOut, slotView{Owner: "core", SlotID: s.ID, Title: s.Title, Entry: s.Entry, Prefix: "/core"})
 		}
@@ -228,6 +231,6 @@ func (u *uiRT) uiLayoutHandler() http.HandlerFunc {
 				setOut = append(setOut, slotView{Owner: "ext", Plugin: p.ID, SlotID: s.ID, Title: s.Title, Entry: s.Entry, Prefix: pfx})
 			}
 		}
-		jsonOut(w, map[string]any{"ok": true, "main": mainOut, "settings": setOut})
+		jsonOut(w, map[string]any{"ok": true, "ready": coreErr == nil && u.webSnapshotReady.Load(), "main": mainOut, "settings": setOut})
 	}
 }

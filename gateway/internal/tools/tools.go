@@ -36,14 +36,15 @@ type Handler struct {
 
 // Tool 是 /tools 目录项（镜像 core 的 api.ToolView，网关侧只取所需字段）。
 type Tool struct {
-	PluginID       string          `json:"plugin_id"`
-	ToolID         string          `json:"tool_id"`
-	Description    string          `json:"description"`
-	Params         json.RawMessage `json:"params,omitempty"`
-	Method         string          `json:"method"`           // 实际调用的控制面方法
-	Output         string          `json:"output,omitempty"` // json | text（空 = json）
-	TimeoutSeconds int             `json:"timeout_seconds,omitempty"`
-	Enabled        bool            `json:"enabled"`
+	PluginID        string          `json:"plugin_id"`
+	ToolID          string          `json:"tool_id"`
+	Description     string          `json:"description"`
+	Params          json.RawMessage `json:"params,omitempty"`
+	Method          string          `json:"method"`           // 实际调用的控制面方法
+	Output          string          `json:"output,omitempty"` // json | text（空 = json）
+	TimeoutSeconds  int             `json:"timeout_seconds,omitempty"`
+	Enabled         bool            `json:"enabled"`
+	AccountRequired bool            `json:"account_required,omitempty"`
 }
 
 // Routes 注册 /tools/* 路由。
@@ -220,7 +221,8 @@ func orDefaultStr(s, def string) string {
 func (h *Handler) invoke(w http.ResponseWriter, r *http.Request, pluginID, toolID string) {
 	t := h.findAny(r.Context(), pluginID, toolID)
 	var body struct {
-		Params json.RawMessage `json:"params"`
+		Params    json.RawMessage `json:"params"`
+		ChannelID string          `json:"channel_id"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8<<20)).Decode(&body); err != nil && err != io.EOF {
 		writeErr(w, http.StatusBadRequest, "请求体不是合法 JSON: "+err.Error())
@@ -233,7 +235,7 @@ func (h *Handler) invoke(w http.ResponseWriter, r *http.Request, pluginID, toolI
 	ctx, cancel := context.WithTimeout(r.Context(), timeout+5*time.Second)
 	defer cancel()
 	res, err := h.IPC.Invoke(ctx, "tools.invoke", map[string]any{
-		"plugin_id": pluginID, "tool_id": toolID, "params": body.Params,
+		"plugin_id": pluginID, "tool_id": toolID, "params": body.Params, "channel_id": body.ChannelID,
 	})
 	if err != nil {
 		writeErr(w, statusForKind(rpc.KindOf(err)), rpc.MessageOf(err))

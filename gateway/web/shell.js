@@ -75,10 +75,20 @@ function setupTabsScroller(navId, prevId, nextId) {
 const mainScroller = setupTabsScroller('mainTabs', 'mainTabsPrev', 'mainTabsNext');
 const settingsScroller = setupTabsScroller('settingsTabs', 'settingsTabsPrev', 'settingsTabsNext');
 
+let layoutRetry = null;
 async function loadLayout() {
-  layout = await api('/gw/ui/layout');
-  renderMainTabs();
-  renderSettingsTabs();
+  try {
+    layout = await api('/gw/ui/layout');
+    renderMainTabs();
+    renderSettingsTabs();
+    if (layout.ready) { clearTimeout(layoutRetry); layoutRetry = null; }
+    else scheduleLayoutRetry();
+  } catch (err) {
+    scheduleLayoutRetry();
+  }
+}
+function scheduleLayoutRetry() {
+  if (layoutRetry === null) layoutRetry = setTimeout(() => { layoutRetry = null; loadLayout(); }, 1000);
 }
 
 function tabKey(s) { return `${s.owner}:${s.plugin || ''}:${s.slot_id}`; }
@@ -86,17 +96,30 @@ function srcOf(s) { return s.prefix + '/' + s.entry; }
 
 function renderMainTabs() {
   const nav = $$('#mainTabs');
-  nav.innerHTML = layout.main.map((s) => `<button class="mtab" data-tab="${esc(tabKey(s))}">${esc(s.title)}</button>`).join('');
-  nav.querySelectorAll('.mtab').forEach((b) => b.addEventListener('click', () => switchMain(b.dataset.tab)));
+  nav.innerHTML = layout.main.map((s) => `<button class="mtab" data-tab="${esc(tabKey(s))}">${esc(s.title)}</button>`).join('') +
+    (layout.ready ? '' : '<button class="mtab loading-tab" disabled aria-label="界面加载中">加载中…</button>');
+  nav.querySelectorAll('.mtab[data-tab]').forEach((b) => b.addEventListener('click', () => switchMain(b.dataset.tab)));
   if (mainScroller) mainScroller.refresh();
-  if (layout.main.length && !activeMain) switchMain(tabKey(layout.main[0]));
+  if (!findMain(activeMain)) {
+    activeMain = null;
+    if (layout.main.length) switchMain(tabKey(layout.main[0]));
+  } else {
+    nav.querySelectorAll('.mtab[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === activeMain));
+  }
 }
 
 function renderSettingsTabs() {
   const nav = $$('#settingsTabs');
-  nav.innerHTML = layout.settings.map((s) => `<button class="mtab" data-tab="${esc(tabKey(s))}">${esc(s.title)}</button>`).join('');
-  nav.querySelectorAll('.mtab').forEach((b) => b.addEventListener('click', () => switchSettings(b.dataset.tab)));
+  nav.innerHTML = layout.settings.map((s) => `<button class="mtab" data-tab="${esc(tabKey(s))}">${esc(s.title)}</button>`).join('') +
+    (layout.ready ? '' : '<button class="mtab loading-tab" disabled aria-label="界面加载中">加载中…</button>');
+  nav.querySelectorAll('.mtab[data-tab]').forEach((b) => b.addEventListener('click', () => switchSettings(b.dataset.tab)));
   if (settingsScroller) settingsScroller.refresh();
+  if (!findSettings(activeSettings)) {
+    activeSettings = null;
+    if (layout.settings.length && !$$('#settingsOverlay').classList.contains('hidden')) switchSettings(tabKey(layout.settings[0]));
+  } else {
+    nav.querySelectorAll('.mtab[data-tab]').forEach((b) => b.classList.toggle('active', b.dataset.tab === activeSettings));
+  }
 }
 
 function findMain(key) { return layout.main.find((s) => tabKey(s) === key); }

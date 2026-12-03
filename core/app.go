@@ -346,16 +346,17 @@ func (a *application) serveIPC() {
 	})
 	ipc.Handle("tools.invoke", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
 		var req struct {
-			PluginID string          `json:"plugin_id"`
-			ToolID   string          `json:"tool_id"`
-			Params   json.RawMessage `json:"params"`
+			PluginID  string          `json:"plugin_id"`
+			ToolID    string          `json:"tool_id"`
+			ChannelID string          `json:"channel_id"`
+			Params    json.RawMessage `json:"params"`
 		}
 		if len(p) > 0 {
 			if err := json.Unmarshal(p, &req); err != nil {
 				return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "参数解析失败: %v", err)
 			}
 		}
-		res, err := a.srv.ToolExec(ctx, req.PluginID, req.ToolID, req.Params)
+		res, err := a.srv.ToolExec(ctx, req.PluginID, req.ToolID, req.Params, req.ChannelID)
 		if err != nil {
 			if ae, ok := api.AsAbilityErr(err); ok {
 				return nil, jsonl.Errorf(ae.Kind, ae.Scope, "%s", ae.Msg)
