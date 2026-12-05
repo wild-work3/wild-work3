@@ -29,7 +29,7 @@ import (
 	"wild-work3/main/rules"
 )
 
-const coreVersion = "0.9.2"
+const coreVersion = "0.9.3"
 
 // 进程级日志（nil 时静默）。stdout 只允许输出协议消息，日志一律走这里/stderr。
 var (

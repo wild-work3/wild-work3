@@ -30,7 +30,7 @@ func Manifest() meta.Manifest {
 		ID: PluginID,
 		// Name 即面板「＋ 自定义模型」按钮文案（账号页按插件 name 渲染入口），沿用旧版叫法。
 		Name:    "自定义模型",
-		Version: "0.9.2",
+		Version: "0.9.3",
 		// 与旧版一致：Provider（渠道标识 + base_url + api_key）全部由用户自建，可任意多个，
 		// 实例 ID 即模型命名空间前缀；因此不预置空配置占位渠道（面板「自定义模型」列表增删改）。
 		MultiChannels: true,

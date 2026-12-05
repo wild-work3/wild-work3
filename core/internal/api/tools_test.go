@@ -15,6 +15,7 @@ import (
 	"wild-work3/main/core/internal/config"
 	"wild-work3/main/core/internal/pool"
 	"wild-work3/main/core/internal/runtime"
+	"wild-work3/main/protocol/authflow"
 	"wild-work3/main/protocol/errkind"
 	"wild-work3/main/protocol/meta"
 )
@@ -154,6 +155,32 @@ func TestAccountToolChannelSelection(t *testing.T) {
 	s.Pool.Cooldown("two@a", "", pool.CoolDead)
 	if got := s.Pool.PickRecent("a").UID; got != "one@a" {
 		t.Fatal(got)
+	}
+}
+
+func TestPluginCredentialSelection(t *testing.T) {
+	s := newToolsServer(t)
+	s.RT.Register(&runtime.Plugin{Met: meta.Manifest{ID: "acct", Capabilities: meta.Capabilities{Control: []string{"accounts.list"}}, Tools: []meta.Tool{{ID: "lookup", Method: "accounts.list", DefaultEnabled: true, AccountRequired: true}}}})
+	if err := s.upsertPluginAuth("acct", &authflow.Account{AuthFile: "first", Nickname: "First"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.Store.Get().Accounts) != 0 || s.Pool.PickRecent("acct") != nil {
+		t.Fatal("plugin auth leaked into channel pool")
+	}
+	if _, err := s.ToolExec(context.Background(), "acct", "lookup", json.RawMessage(`{"uid":"forged"}`)); err == nil || !strings.Contains(err.Error(), "未知插件凭据") {
+		t.Fatalf("forged uid: %v", err)
+	}
+	if err := s.upsertPluginAuth("acct", &authflow.Account{AuthFile: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ToolExec(context.Background(), "acct", "lookup", nil); err == nil || !strings.Contains(err.Error(), "uid") {
+		t.Fatalf("ambiguous: %v", err)
+	}
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, httptest.NewRequest("GET", "/api/plugin-auths?plugin_id=acct", nil))
+	var got []config.PluginAuth
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil || len(got) != 2 {
+		t.Fatalf("list: %s %v", rec.Body.String(), err)
 	}
 }
 

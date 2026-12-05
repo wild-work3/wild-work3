@@ -6,21 +6,28 @@ import (
 	"wild-work3/main/protocol/cli"
 )
 
-// TestDebugEnvPropagatesToPlugins 锁定 W3-84：`--debug` / `--trace` 是两个独立开关，
-// 但都要显式带给插件子进程——否则插件即使实现了也收不到，「全链透传」就是空话。
-func TestDebugEnvPropagatesToPlugins(t *testing.T) {
-	cli.SetDebug(false)
-	cli.SetTrace(false)
-	defer cli.SetDebug(false)
-	if got := debugEnv(); len(got) != 0 {
-		t.Fatalf("默认应为空: %v", got)
+// debugEnv 把统一调试级别显式传给插件子进程（W3-87：三级取代 --trace/--debug 两布尔）。
+func TestDebugEnvLevels(t *testing.T) {
+	defer cli.SetTraceLevel(cli.TraceOff)
+
+	cases := []struct {
+		lvl  cli.TraceLevel
+		want []string
+	}{
+		{cli.TraceOff, nil},
+		{cli.TraceOn, []string{"WW3_TRACE=on"}},
+		{cli.TraceVerbose, []string{"WW3_TRACE=verbose"}},
 	}
-	cli.SetDebug(true)
-	if got := debugEnv(); len(got) != 1 || got[0] != "WW3_DEBUG=1" {
-		t.Fatalf("debug 未透传: %v", got)
-	}
-	cli.SetTrace(true)
-	if got := debugEnv(); len(got) != 2 {
-		t.Fatalf("trace+debug 应各一条: %v", got)
+	for _, c := range cases {
+		cli.SetTraceLevel(c.lvl)
+		got := debugEnv()
+		if len(got) != len(c.want) {
+			t.Fatalf("%v: 期望 %v，实得 %v", c.lvl, c.want, got)
+		}
+		for i := range c.want {
+			if got[i] != c.want[i] {
+				t.Fatalf("%v: 期望 %v，实得 %v", c.lvl, c.want, got)
+			}
+		}
 	}
 }

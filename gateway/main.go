@@ -32,7 +32,7 @@ import (
 	"wild-work3/main/rules/ruleset"
 )
 
-const gatewayVersion = "0.9.2"
+const gatewayVersion = "0.9.3"
 
 // protocolVersion 当前 IPC 协议版本（版本门比较基准，与 main/protocol 保持一致）。
 const protocolVersion = 1
@@ -143,12 +143,11 @@ func main() {
 	// 先建配置存储，再算监听与 core 地址：W3-37 定案 2 把「core 听哪里」的决定权交给 gateway，
 	// gateway 不再读 core 的配置段（原 readCoreBase/listenOf 已删，顺带消掉「gateway 必须抢先迁移 core 段」的时序 hack）。
 	cfgStore := newGWConfig(data) // 可热更新的 gateway 配置（管理口令/API Key/监听/core_listen）
-	// trace / debug 由启动快照决定；PUT 仅持久化，重启后才会传给 core/plugin（W3-59/W3-84）。
-	if cfgStore.Get().Trace {
-		cli.SetTrace(true)
-	}
-	if cfgStore.Get().Debug {
-		cli.SetDebug(true)
+	// 调试级别（W3-87 三级）由启动快照决定；PUT 仅持久化，重启后才传给 core/plugin。
+	// 命令行 `--trace <level>` 已在 cli.Parse 里生效，此时若配置也是非 off 则以配置为准
+	// （用户点面板就是明确意图）；但 CLI 显式给了级别时不覆盖它（CLI > 配置）。
+	if lvl := cfgStore.Get().traceLevel(); lvl != cli.TraceOff && cli.TraceLevelOf() == cli.TraceOff {
+		cli.SetTraceLevel(lvl)
 	}
 
 	// 监听地址：命令行 > 配置文件 > 默认
@@ -566,8 +565,13 @@ type gatewayConfig struct {
 	APIKey     string `json:"api_key"`
 	AdminPass  string `json:"admin_password"`
 	CoreListen string `json:"core_listen,omitempty"` // core 管理面监听（缺省 = 对外端口 +1）
-	Trace      bool   `json:"trace"`                 // 调试落盘（完整报文）；修改后重启 gateway 才生效
-	Debug      bool   `json:"debug"`                 // 调试日志级别（不含报文，可长期开）；重启后生效，全链透传
+	// 调试级别（W3-87 三级，取代早先并存的 trace/debug 两个布尔）：
+	//   off（缺省）/ on（只提日志级别，不含正文与凭据，可长期开）/ verbose（再加完整报文落盘）。
+	// 修改后**重启 gateway 才生效**（级别在启动时快照并传给 core 与全部插件）。
+	TraceLevel string `json:"trace_level,omitempty"`
+	// Trace/Debug 是历史字段，仅供一次性的配置迁移读取（见 traceLevel()）。
+	Trace bool `json:"trace,omitempty"`
+	Debug bool `json:"debug,omitempty"`
 
 	// 分发与更新（W3-48 v2）：注册表仓 / 分支 / 代理 / 缓存时长。
 	// 一律「CLI > env > 本段 > 内置默认」，且 CLI/env 不落盘。
@@ -825,3 +829,24 @@ func openPath(p string) error {
 
 // askYesNo 弹是/否框（Windows 走 MessageBox；其他平台退化为直接确认）。
 func askYesNo(title, msg string) bool { return askYesNoImpl(title, msg) }
+
+// traceLevel 解析生效的调试级别（W3-87：三级取代早先并存的 trace/debug 两个布尔）。
+//
+// 优先级：新字段 trace_level > 历史字段 trace/debug。历史字段只在这里读一次，
+// 目的是让老配置文件不至于「设了 trace=true 却悄悄不生效」——那比报错更难受。
+// 但**不写回**：用户下次在面板改级别时自然会被新字段覆盖，无需迁移代码。
+func (c gatewayConfig) traceLevel() cli.TraceLevel {
+	if c.TraceLevel != "" {
+		if lvl, ok := cli.ParseTraceLevel(c.TraceLevel); ok {
+			return lvl
+		}
+	}
+	// 历史组合：debug（只提级别）与 trace（落报文），verbose 优先。
+	if c.Trace {
+		return cli.TraceVerbose
+	}
+	if c.Debug {
+		return cli.TraceOn
+	}
+	return cli.TraceOff
+}

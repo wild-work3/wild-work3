@@ -40,7 +40,7 @@ func Manifest() meta.Manifest {
 	return meta.Manifest{
 		ID:      PluginID,
 		Name:    "Agent 拦截器（死循环守卫 + 工具总线）",
-		Version: "0.9.2",
+		Version: "0.9.3",
 		Protocol: meta.ProtocolRng{
 			Min: 1,
 			Max: 1,

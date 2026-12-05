@@ -76,6 +76,17 @@ type Account struct {
 	Unit      string   `json:"unit,omitempty"`
 }
 
+// PluginAuth 是不属于任何渠道的插件凭据元数据；凭据本身始终由插件保管。
+type PluginAuth struct {
+	PluginID  string   `json:"plugin_id"`
+	UID       string   `json:"uid"` // 插件侧 auth_file（缺省为上游 uid）
+	Nickname  string   `json:"nickname,omitempty"`
+	LoginKind string   `json:"login_kind,omitempty"`
+	ExpiresAt string   `json:"expires_at,omitempty"`
+	Credits   *float64 `json:"credits,omitempty"`
+	Unit      string   `json:"unit,omitempty"`
+}
+
 // Compat 下游兼容层参数（旧版 compat 段）：模型名映射 + max_tokens 封顶。
 type Compat struct {
 	// MaxTokensCap 转发上游前对 max_tokens 封顶（0 = 不限制）。
@@ -86,11 +97,12 @@ type Compat struct {
 
 // Config 全量配置。
 type Config struct {
-	Listen    string           `json:"listen"`         // 管理面 HTTP 监听（127.0.0.1:7864）
-	APIKey    string           `json:"api_key"`        // 模型鉴权 key（/v1/*）
-	AdminPass string           `json:"admin_password"` // 管理口令（由 gateway 校验；core 只存）
-	Channels  []*ChannelConfig `json:"channels"`
-	Accounts  []*Account       `json:"accounts"`
+	Listen      string           `json:"listen"`         // 管理面 HTTP 监听（127.0.0.1:7864）
+	APIKey      string           `json:"api_key"`        // 模型鉴权 key（/v1/*）
+	AdminPass   string           `json:"admin_password"` // 管理口令（由 gateway 校验；core 只存）
+	Channels    []*ChannelConfig `json:"channels"`
+	Accounts    []*Account       `json:"accounts"`
+	PluginAuths []*PluginAuth    `json:"plugin_auths,omitempty"`
 	// 模型名路由：model -> channel_id（精确或通配 *）
 	ModelRoutes    map[string]string `json:"model_routes,omitempty"`
 	DefaultChannel string            `json:"default_channel,omitempty"`

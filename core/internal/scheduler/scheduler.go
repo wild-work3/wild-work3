@@ -29,7 +29,7 @@ import (
 type Tasks interface {
 	// RefreshAccounts 凭据续期（保活）。返回成功/失败数。
 	RefreshAccounts(ctx context.Context) (ok, failed int)
-	// Checkin 每日签到（只对声明了 accounts.checkin 的渠道发）。返回成功/失败数。
+	// Checkin 每日签到/奖励领取（只对声明了 rewards.claim 的渠道发）。返回成功/失败数。
 	Checkin(ctx context.Context) (ok, failed int)
 	// RefreshCredits 拉取额度明细 → 差分记账 + 回写选号摘要。返回成功/失败数。
 	RefreshCredits(ctx context.Context) (ok, failed int)

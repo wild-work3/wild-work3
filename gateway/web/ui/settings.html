@@ -35,9 +35,19 @@
   <section class="card settings-group" aria-labelledby="runtimeTitle">
     <h2 id="runtimeTitle">运行选项</h2>
     <label><input type="checkbox" id="setAutostart"> 开机自启</label>
-    <label><input type="checkbox" id="setDebug"> 调试日志（记录路由/换号/耗时等判定，不含凭据与正文；可长期开）</label>
-    <label><input type="checkbox" id="setTrace"> 调试落盘（记录完整请求与响应，含凭据明文；仅临时排障用）</label>
-    <div class="hint" id="debugHint">两个开关都会传到 core 与全部插件；修改后需重启 gateway 生效。出问题时请开启「调试日志」并把 <code>&lt;数据目录&gt;/logs/</code> 一并回传作者。</div>
+    <label for="setTraceLevel">调试级别
+      <select id="setTraceLevel" class="sel">
+        <option value="off">关闭（缺省）</option>
+        <option value="on">基本（路由/换号/耗时等判定，不含凭据与正文）</option>
+        <option value="verbose">详细（另落完整请求与响应，含凭据明文）</option>
+      </select>
+    </label>
+    <div class="hint" id="debugHint">
+      <b>关闭</b>：不额外记录。<b>基本</b>：只提日志级别，<b>可以长期开着</b>——出问题时把这个级别打开、把
+      <code>&lt;数据目录&gt;/logs/</code> 一并回传作者。<b>详细</b>：再落完整报文到
+      <code>logs/trace@&lt;组件&gt;@&lt;日期&gt;.jsonl</code>，含 <code>Authorization</code>/<code>Cookie</code> 明文，
+      <b>仅临时排障用</b>。级别会传给 core 与全部插件；修改后需重启 gateway 生效。
+    </div>
   </section>
   <p id="saveStatus" class="settings-status" role="status" aria-live="polite"></p>
 </div>

@@ -187,38 +187,81 @@ func (s *Server) ToolExec(ctx context.Context, pluginID, toolID string, params j
 				channels = append(channels, ch)
 			}
 		}
-		if channelID == "" && len(channels) == 1 {
+		// 显式插件凭据优先于渠道推断；两套身份互不冒充。
+		requested, _ := pm["uid"].(string)
+		pluginAuthSelected, pluginAuthCount := false, 0
+		for _, a := range cfg.PluginAuths {
+			if a.PluginID != pluginID {
+				continue
+			}
+			pluginAuthCount++
+			if requested != "" && a.UID == requested {
+				pluginAuthSelected = true
+			}
+		}
+		if channelID == "" && !pluginAuthSelected && len(channels) == 1 && requested == "" {
 			channelID = channels[0].ID
 		}
-		if channelID == "" {
-			return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "账号工具需要 channel_id（多渠道时不可推断）"}
-		}
-		ch := s.Store.Channel(channelID)
-		if ch == nil || ch.PluginID != pluginID || !ch.Enabled {
-			return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "channel_id 不属于该插件的可用渠道: " + channelID}
-		}
-		acct := s.Pool.PickRecent(channelID)
-		if acct == nil {
-			return nil, &abilityErr{code: 404, kind: errkind.NotFound, scope: errkind.ScopeChannel, msg: "渠道没有可用账号: " + channelID}
-		}
-		remote := acct.UID
-		for _, a := range cfg.Accounts {
-			if a.UID == acct.UID {
-				remote = orDefault(a.RemoteUID, a.UID)
-				break
+		if channelID == "" && (len(channels) == 0 || pluginAuthSelected || (pluginAuthCount > 0 && len(channels) != 1)) {
+			auths := make([]*config.PluginAuth, 0)
+			for _, a := range cfg.PluginAuths {
+				if a.PluginID == pluginID {
+					auths = append(auths, a)
+				}
 			}
-		}
-		if pm == nil {
-			pm = map[string]any{}
-		}
-		pm["uid"] = remote
-		pm["config"] = s.chCfg(ch)
-		// Only successful calls update recency, never attempted selections.
-		defer func() {
-			if rec.OK {
-				s.Pool.NoteSuccess(acct.UID, channelID)
+			// Explicit selection is accepted only as a stored identifier, never as arbitrary caller-supplied uid.
+			var chosen *config.PluginAuth
+			for _, a := range auths {
+				if requested == a.UID {
+					chosen = a
+					break
+				}
 			}
-		}()
+			if requested != "" && chosen == nil {
+				return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "未知插件凭据"}
+			}
+			if chosen == nil && len(auths) == 1 {
+				chosen = auths[0]
+			}
+			if chosen == nil {
+				return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "请指定已保存的插件凭据 uid"}
+			}
+			if pm == nil {
+				pm = map[string]any{}
+			}
+			pm["uid"] = chosen.UID
+			pm["config"] = map[string]any{}
+		} else {
+			if channelID == "" {
+				return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "账号工具需要 channel_id（多渠道时不可推断）"}
+			}
+			ch := s.Store.Channel(channelID)
+			if ch == nil || ch.PluginID != pluginID || !ch.Enabled {
+				return nil, &abilityErr{code: 400, kind: errkind.BadParams, scope: errkind.ScopeRequest, msg: "channel_id 不属于该插件的可用渠道: " + channelID}
+			}
+			acct := s.Pool.PickRecent(channelID)
+			if acct == nil {
+				return nil, &abilityErr{code: 404, kind: errkind.NotFound, scope: errkind.ScopeChannel, msg: "渠道没有可用账号: " + channelID}
+			}
+			remote := acct.UID
+			for _, a := range cfg.Accounts {
+				if a.UID == acct.UID {
+					remote = orDefault(a.RemoteUID, a.UID)
+					break
+				}
+			}
+			if pm == nil {
+				pm = map[string]any{}
+			}
+			pm["uid"] = remote
+			pm["config"] = s.chCfg(ch)
+			// Only successful calls update recency, never attempted selections.
+			defer func() {
+				if rec.OK {
+					s.Pool.NoteSuccess(acct.UID, channelID)
+				}
+			}()
+		}
 	}
 	// 超时：工具声明优先，缺省用控制面默认（30s）；非对话量级。
 	timeout := time.Duration(t.TimeoutSeconds) * time.Second

@@ -583,20 +583,17 @@ func (m *Manager) call(ctx context.Context, group, pluginID, method string, para
 	}, method, params, cb)
 }
 
-// debugEnv 把全组件通用调试开关显式传给插件子进程（W3-59 / W3-84）。
+// debugEnv 把统一调试级别显式传给插件子进程（W3-59 → W3-87 三级化）。
 //
 // 环境变量本来就会被 exec 继承，但显式再塞一次成本为零，且不受调用方自定义
-// Env 覆盖的影响——`--trace` / `--debug` 是契约级调试开关，要求一次开启、全链生效。
-// 两者独立：trace 落完整报文，debug 只提日志级别。
+// Env 覆盖的影响——调试级别是契约级开关，要求一次开启、全链生效。
+// 只传一个变量（WW3_TRACE=off|on|verbose）：早期的 WW3_DEBUG 已弃用，
+// 传两个布尔会出现父 off / 子 on 这类无法解释的状态。
 func debugEnv() []string {
-	var out []string
-	if cli.TraceEnabled() {
-		out = append(out, "WW3_TRACE=1")
+	if lvl := cli.TraceLevelOf(); lvl != cli.TraceOff {
+		return []string{"WW3_TRACE=" + lvl.String()}
 	}
-	if cli.DebugEnabled() {
-		out = append(out, "WW3_DEBUG=1")
-	}
-	return out
+	return nil
 }
 
 // gapBefore 若距上次调用不足 BatchGap 则等待（可被 ctx 取消）。key 是分组键（渠道实例 ID）。

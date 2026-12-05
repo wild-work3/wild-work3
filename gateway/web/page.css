@@ -70,6 +70,9 @@ label { display: block; margin: 8px 0; color: var(--text-2); font-size: 13px; }
 label:has(> input[type="checkbox"]) { display: flex; align-items: center; gap: 7px; }
 .ipt { width: 100%; padding: 7px 10px; margin-top: 4px; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font-size: 13px; outline: none; }
 .ipt:focus { border-color: var(--primary); }
+/* 下拉选择（调试级别等）：与 .ipt 同形，避免另造一套控件样式 */
+select.ipt, .sel { width: 100%; padding: 7px 10px; margin-top: 4px; background: var(--panel2); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font-size: 13px; outline: none; }
+select.ipt:focus, .sel:focus { border-color: var(--primary); }
 .btn { padding: 7px 16px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); border-radius: 6px; cursor: pointer; font-size: 13px; }
 .btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
 .btn.primary:hover { background: var(--primary-strong); }

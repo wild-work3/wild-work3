@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"wild-work3/main/appconfig"
+	"wild-work3/main/protocol/cli"
 )
 
 // gwConfig gateway 配置（可热更新 + 原子落盘）。
@@ -262,8 +263,8 @@ func gwStateView(cfg *gwConfig, listen string) map[string]any {
 		"admin_password":     maskSecret(c.AdminPass),
 		"admin_password_set": c.AdminPass != "",
 		"autostart":          autostartEnabled(),
-		"trace":              c.Trace,
-		"debug":              c.Debug,
+		// W3-87：只暴露一个三级字段（trace_level），不再暴露两个布尔。
+		"trace_level":        c.traceLevel().String(),
 	}
 }
 
@@ -298,8 +299,7 @@ func gwConfigHandler(cfg *gwConfig, onSaved func()) http.HandlerFunc {
 				APIKey        *string `json:"api_key"`
 				AdminPassword *string `json:"admin_password"`
 				Autostart     *bool   `json:"autostart"`
-				Trace         *bool   `json:"trace"`
-				Debug         *bool   `json:"debug"`
+				TraceLevel    *string `json:"trace_level"`
 			}
 			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 				jsonErr(w, http.StatusBadRequest, err.Error())
@@ -319,13 +319,14 @@ func gwConfigHandler(cfg *gwConfig, onSaved func()) http.HandlerFunc {
 					c.AdminPass = *body.AdminPassword
 					msgParts = append(msgParts, "管理口令")
 				}
-				if body.Trace != nil {
-					c.Trace = *body.Trace
-					msgParts = append(msgParts, "调试落盘（重启 gateway 后生效）")
-				}
-				if body.Debug != nil {
-					c.Debug = *body.Debug
-					msgParts = append(msgParts, "调试日志（重启 gateway 后生效）")
+				if body.TraceLevel != nil {
+					if lvl, ok := cli.ParseTraceLevel(*body.TraceLevel); ok {
+						c.TraceLevel = lvl.String()
+						// 写过新字段就把历史字段清掉，避免「新值 off、旧值 trace=true」
+						// 在 traceLevel() 里被判成 verbose（历史字段只作读兜底）。
+						c.Trace, c.Debug = false, false
+						msgParts = append(msgParts, "调试级别="+lvl.String()+"（重启 gateway 后生效）")
+					}
 				}
 			}); err != nil {
 				jsonErr(w, http.StatusInternalServerError, err.Error())

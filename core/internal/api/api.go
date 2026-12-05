@@ -23,6 +23,13 @@ import (
 	"wild-work3/main/protocol/meta"
 )
 
+// rewardsClaim 是新能力名；未迁移的插件仍声明旧名，调用时按 manifest 选择。
+//
+// 早期叫 `accounts.checkin`（语义过窄，只暗示「签到」），但它实际承担所有「领一下奖励」类操作：
+// 每日签到、领券、凑积分、额度刷新前的保活……今统一到 `rewards.claim` 这个更宽泛的术语。
+// **只改名字，功能零变化**：仍是对整条渠道发一次批次调用（uid 留空），插件自己决定领几个账号。
+const rewardsClaim = "rewards.claim"
+
 // Server core 管理面。
 type Server struct {
 	Store  *config.Store
@@ -93,6 +100,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/channels/", s.route(s.channelOne))
 	mux.HandleFunc("/api/accounts", s.get(s.accounts))
 	mux.HandleFunc("/api/accounts/sync", s.post(s.accountsSync))
+	mux.HandleFunc("/api/plugin-auths", s.get(s.pluginAuths))
 	mux.HandleFunc("/api/accounts/", s.route(s.accountOne))
 	mux.HandleFunc("/api/usage", s.get(s.usage))
 	mux.HandleFunc("/api/credits", s.get(s.credits))
@@ -894,10 +902,16 @@ func (s *Server) accountOne(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	case "refresh", "checkin":
 		// 转发到插件控制面（能力未声明则返回可读提示）
-		if !s.hasCap(pluginID, "accounts."+op) {
+		method := "accounts." + op
+		if op == "checkin" {
+			if pl := s.RT.Plugin(pluginID); pl != nil {
+				method = rewardMethod(pl.Met)
+			}
+		}
+		if method == "" || !s.hasCap(pluginID, method) {
 			return errf("渠道 %s 不支持 %s", pluginID, op)
 		}
-		res, err := s.RT.Call(r.Context(), pluginID, "accounts."+op,
+		res, err := s.RT.Call(r.Context(), pluginID, method,
 			map[string]any{"uid": remoteUID, "config": chConfig})
 		if err != nil {
 			Logf("账号 %s %s 失败: %v", uid, op, err)
@@ -926,7 +940,9 @@ func (s *Server) accountView(uid string) map[string]any {
 	return nil
 }
 
-// checkinAll 对所有声明了 accounts.checkin 能力的渠道批量签到。
+// checkinAll 对所有声明了 rewards.claim 能力的渠道批量领取奖励（原 accounts.checkin，W3-87 统一术语）。
+//
+// 只改名不改语义：仍是「对整条渠道发一次批次调用、uid 留空、插件自己决定签几个账号」。
 //
 // 按插件分组（CallByPlugin）：同一渠道内多个账号串行 + 间隔（签到会写上游，不能并发压同一上游），
 // 不同渠道是不同供应商，可以并行。
@@ -935,11 +951,16 @@ func (s *Server) checkinAll(w http.ResponseWriter, r *http.Request) error {
 	skipped := 0
 	for _, ch := range s.Store.Get().Channels {
 		pl := s.RT.Plugin(ch.PluginID)
-		if pl == nil || !pl.Met.Capabilities.HasControl("accounts.checkin") {
+		if pl == nil {
 			skipped++
 			continue
 		}
-		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "accounts.checkin",
+		method := rewardMethod(pl.Met)
+		if method == "" {
+			skipped++
+			continue
+		}
+		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: method,
 			Params: map[string]any{"config": s.chCfg(ch)}})
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Duration(len(jobs)+1)*time.Minute)
@@ -958,6 +979,17 @@ func (s *Server) checkinAll(w http.ResponseWriter, r *http.Request) error {
 	Logf("%s", msg)
 	writeJSON(w, map[string]any{"ok": true, "message": msg})
 	return nil
+}
+
+// rewardMethod 优先新名；旧插件未迁移前仍执行原签到，避免功能中断。
+func rewardMethod(m meta.Manifest) string {
+	if m.Capabilities.HasControl(rewardsClaim) {
+		return rewardsClaim
+	}
+	if m.Capabilities.HasControl("accounts.checkin") {
+		return "accounts.checkin"
+	}
+	return ""
 }
 
 // hasCap 判定插件是否声明了某控制面能力（未安装插件返回 false）。

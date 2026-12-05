@@ -46,9 +46,8 @@ type ChannelView struct {
 	CreditSum    string   `json:"credit_sum"`
 	Enabled      bool     `json:"enabled"`
 	Models       int      `json:"models"` // 数量（前端 `c.models 模型`）；明细在 /core/fees
-	// Free 该渠道实例是插件声明的「开箱即用免费/匿名通道」（W3-78）。
-	// 前端据此**不出「＋ 添加」按钮**（没有可添加的东西），并把它的虚拟账号卡片默认收起。
-	Free bool `json:"free,omitempty"`
+	// Anonymous 无凭据也可调用（匿名/免费池通道，W3-87）。
+	Anonymous bool `json:"anonymous,omitempty"`
 }
 
 // AccountView 账号卡片视图。
@@ -143,11 +142,12 @@ func (s *Server) channelsView() []ChannelView {
 			v.Color = orDefault(p.Met.Color, v.Color)
 			v.Icon = orDefault(p.Met.Icon, v.Icon)
 			v.Capabilities = append(append([]string{}, p.Met.Capabilities.Control...), p.Met.Capabilities.Conversation...)
-			// 免费通道：按「当前实例 ID」或「它是由哪个 default 实例预置来的」判定。
-			// 后者是必要的：用户把 chatgpt-anon 改名后 ID 不再是 chatgpt-anon，
-			// 但它依旧是那个开箱即用的免费通道，不该因此冒出一个「＋ 添加」按钮。
-			if free := p.Met.FreeChannelIDs(); len(free) > 0 {
-				v.Free = free[ch.ID] || free[ch.DefaultID]
+			// 渠道只报告匿名可用性；凭据添加资格来自插件 auth 能力，与渠道实例无关。
+			for _, def := range p.Met.DefaultChannels {
+				if def.ID == ch.ID || def.ID == ch.DefaultID {
+					v.Anonymous = def.Anonymous || def.Free // 存量插件仍使用 free
+					break
+				}
 			}
 		}
 		// 账号聚合：数量 / 冷却 / 余额合计

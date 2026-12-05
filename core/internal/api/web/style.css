@@ -153,6 +153,9 @@ body { background: var(--bg); color: var(--text); font-family: -apple-system,"Se
 }
 .fn-spacer { flex: 1; }
 
+.plugin-auths { margin-bottom: 16px; }
+.plugin-auths h3 { margin: 0 0 8px; }
+.plugin-auth-row { display: flex; gap: 16px; flex-wrap: wrap; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 6px; }
 .acct-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 /* 列表视图：容器退化为纵向块（否则表格会被网格的两条轨道挤成半宽）。 */
 .acct-grid.list-mode { display: block; }

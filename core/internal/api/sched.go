@@ -88,17 +88,25 @@ func (s *Server) disableAccount(uid string) {
 	})
 }
 
-// Checkin 每日签到：只对声明 accounts.checkin 的渠道发（批次级，uid 留空）。
+// Checkin 每日签到（奖励领取）：只对声明 rewards.claim 的渠道发（批次级，uid 留空）。
 // 签到成功后顺带刷新该渠道的额度明细，让签到发放立刻进流水。
 func (s *Server) Checkin(ctx context.Context) (ok, failed int) {
 	var jobs []runtime.Job
 	var chans []config.ChannelConfig
 	for _, ch := range s.Store.Get().Channels {
-		if !ch.Enabled || !s.hasCap(ch.PluginID, "accounts.checkin") {
+		if !ch.Enabled {
+			continue
+		}
+		pl := s.RT.Plugin(ch.PluginID)
+		if pl == nil {
+			continue
+		}
+		method := rewardMethod(pl.Met)
+		if method == "" {
 			continue
 		}
 		chans = append(chans, *ch)
-		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: "accounts.checkin",
+		jobs = append(jobs, runtime.Job{PluginID: ch.PluginID, Group: ch.ID, Method: method,
 			Params: map[string]any{"config": s.chCfg(ch)}})
 	}
 	if len(jobs) == 0 {

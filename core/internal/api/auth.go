@@ -74,6 +74,24 @@ func forgetFlow(id string) {
 // 返回该渠道声明的登录方式（前端据此决定显示「打开浏览器/输入 API Key/CDP」等）。
 func (s *Server) authMethods(w http.ResponseWriter, r *http.Request) error {
 	ch := s.Store.Channel(r.URL.Query().Get("channel"))
+	if id := r.URL.Query().Get("plugin_id"); id != "" {
+		if r.URL.Query().Get("channel") != "" {
+			return errf("channel 与 plugin_id 不可同时指定")
+		}
+		if s.RT.Plugin(id) == nil {
+			return errf("插件未安装: %s", id)
+		}
+		if !s.hasCap(id, "auth.methods") {
+			writeJSON(w, authflow.MethodsResult{Methods: []authflow.Method{}})
+			return nil
+		}
+		res, err := s.RT.Call(r.Context(), id, "auth.methods", map[string]any{"config": map[string]any{}})
+		if err != nil {
+			return errf("%v", err)
+		}
+		writeJSON(w, json.RawMessage(res.Result))
+		return nil
+	}
 	if ch == nil {
 		return errf("渠道不存在: %s", r.URL.Query().Get("channel"))
 	}
@@ -96,12 +114,36 @@ func (s *Server) authMethods(w http.ResponseWriter, r *http.Request) error {
 func (s *Server) authBegin(w http.ResponseWriter, r *http.Request) error {
 	var body struct {
 		ChannelID string            `json:"channel_id"`
+		PluginID  string            `json:"plugin_id"`
 		Method    string            `json:"method"`
 		Region    string            `json:"region"`
 		Values    map[string]string `json:"values"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		return err
+	}
+	if body.PluginID != "" {
+		if body.ChannelID != "" {
+			return errf("channel_id 与 plugin_id 不可同时指定")
+		}
+		if s.RT.Plugin(body.PluginID) == nil || !s.hasCap(body.PluginID, "auth.begin") {
+			return errf("插件未安装或不支持登录: %s", body.PluginID)
+		}
+		res, err := s.RT.Call(r.Context(), body.PluginID, "auth.begin", map[string]any{"method": orDefault(body.Method, "default"), "region": body.Region, "values": body.Values, "config": map[string]any{}})
+		if err != nil {
+			return errf("%v", err)
+		}
+		var br authflow.BeginResult
+		_ = json.Unmarshal(res.Result, &br)
+		if br.Fields == nil {
+			br.Fields = s.methodFields(r, &config.ChannelConfig{PluginID: body.PluginID, Config: map[string]any{}}, br.Method, body.Region)
+			if br.Fields != nil {
+				res.Result, _ = json.Marshal(br)
+			}
+		}
+		rememberFlow(br.FlowID, "", body.PluginID, body.Region)
+		writeJSON(w, json.RawMessage(res.Result))
+		return nil
 	}
 	ch := s.Store.Channel(body.ChannelID)
 	if ch == nil {
@@ -220,6 +262,13 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) error {
 		return nil
 	}
 	ch := s.Store.Channel(f.ChannelID)
+	if f.ChannelID == "" && s.RT.Plugin(f.PluginID) != nil {
+		res, err := s.RT.Call(r.Context(), f.PluginID, "auth.status", map[string]any{"flow_id": body.FlowID, "config": map[string]any{}})
+		if err != nil {
+			return errf("%v", err)
+		}
+		return s.finishStatus(w, nil, body.FlowID, res.Result)
+	}
 	if ch == nil {
 		forgetFlow(body.FlowID)
 		return errf("渠道已删除: %s", f.ChannelID)
@@ -237,10 +286,18 @@ func (s *Server) finishStatus(w http.ResponseWriter, ch *config.ChannelConfig, f
 	var st authflow.StatusResult
 	_ = json.Unmarshal(raw, &st)
 	if st.State == authflow.StateSuccess && st.Account != nil {
-		if err := s.upsertAccount(ch, st.Account); err != nil {
+		var err error
+		if ch == nil {
+			err = s.upsertPluginAuth(lookupPluginForFlow(flowID), st.Account)
+		} else {
+			err = s.upsertAccount(ch, st.Account)
+		}
+		if err != nil {
 			return errf("账号保存失败: %v", err)
 		}
-		Logf("渠道 %s 登录成功：%s", ch.ID, orDefault(st.Account.Nickname, st.Account.UID))
+		if ch != nil {
+			Logf("渠道 %s 登录成功：%s", ch.ID, orDefault(st.Account.Nickname, st.Account.UID))
+		}
 	}
 	// 终止态处理：成功时保留记录一小段时间，避免前端多个在途 poll 里后到的那个把
 	// 已经成功的流程报成 expired（前端会立刻停轮询，但请求可能已发出）。
@@ -256,6 +313,40 @@ func (s *Server) finishStatus(w http.ResponseWriter, ch *config.ChannelConfig, f
 		forgetFlow(flowID)
 	}
 	writeJSON(w, raw)
+	return nil
+}
+
+func lookupPluginForFlow(id string) string { f, _ := lookupFlow(id); return f.PluginID }
+
+func (s *Server) upsertPluginAuth(id string, a *authflow.Account) error {
+	remote := orDefault(a.AuthFile, a.UID)
+	if id == "" || remote == "" {
+		return errf("插件或凭据标识缺失")
+	}
+	return s.Store.Update(func(c *config.Config) error {
+		for _, x := range c.PluginAuths {
+			if x.PluginID == id && x.UID == remote {
+				x.Nickname = orDefault(a.Nickname, remote)
+				x.LoginKind = a.LoginKind
+				x.ExpiresAt = a.ExpiresAt
+				x.Credits = a.Credits
+				x.Unit = a.Unit
+				return nil
+			}
+		}
+		c.PluginAuths = append(c.PluginAuths, &config.PluginAuth{PluginID: id, UID: remote, Nickname: orDefault(a.Nickname, remote), LoginKind: a.LoginKind, ExpiresAt: a.ExpiresAt, Credits: a.Credits, Unit: a.Unit})
+		return nil
+	})
+}
+
+func (s *Server) pluginAuths(w http.ResponseWriter, r *http.Request) error {
+	out := make([]*config.PluginAuth, 0)
+	for _, a := range s.Store.Get().PluginAuths {
+		if r.URL.Query().Get("plugin_id") == "" || a.PluginID == r.URL.Query().Get("plugin_id") {
+			out = append(out, a)
+		}
+	}
+	writeJSON(w, out)
 	return nil
 }
 
@@ -320,6 +411,7 @@ func (s *Server) accountsSync(w http.ResponseWriter, r *http.Request) error {
 // upsert 串行做——Store.Update 是读改写，不能并发。
 func (s *Server) SyncAccounts(ctx context.Context) int {
 	type task struct {
+		pluginID  string
 		ch        *config.ChannelConfig
 		res       jsonl.Msg
 		err       error
@@ -335,7 +427,23 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 		if p == nil || !p.Met.Capabilities.HasControl("accounts.list") {
 			continue
 		}
-		tasks = append(tasks, task{ch: ch})
+		tasks = append(tasks, task{ch: ch, pluginID: ch.PluginID})
+	}
+	// Plugins without any channel still own credentials; do not create synthetic channels.
+	for _, p := range s.RT.Plugins() {
+		if !p.Met.Capabilities.HasControl("accounts.list") {
+			continue
+		}
+		hasChannel := false
+		for _, ch := range s.Store.Get().Channels {
+			if ch.PluginID == p.Met.ID {
+				hasChannel = true
+				break
+			}
+		}
+		if !hasChannel {
+			tasks = append(tasks, task{pluginID: p.Met.ID})
+		}
 	}
 	var wg sync.WaitGroup
 	// 有界并发：最多 SyncAccountMaxConcurrent（4）个 accounts.list 进程同时在跑。
@@ -348,8 +456,11 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 			sem <- struct{}{} // 获取并发配额
 			defer func() { <-sem }()
 			t := &tasks[i]
-			t.res, t.err = s.RT.CallGroup(ctx, t.ch.ID, t.ch.PluginID, "accounts.list",
-				map[string]any{"config": t.ch.Config})
+			if t.ch == nil {
+				t.res, t.err = s.RT.Call(ctx, t.pluginID, "accounts.list", map[string]any{"config": map[string]any{}})
+			} else {
+				t.res, t.err = s.RT.CallGroup(ctx, t.ch.ID, t.ch.PluginID, "accounts.list", map[string]any{"config": t.ch.Config})
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -379,7 +490,13 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 				continue
 			}
 			t.reported = append(t.reported, remote)
-			if s.upsertAccount(t.ch, &out.Accounts[j]) == nil {
+			var err error
+			if t.ch == nil {
+				err = s.upsertPluginAuth(t.pluginID, &out.Accounts[j])
+			} else {
+				err = s.upsertAccount(t.ch, &out.Accounts[j])
+			}
+			if err == nil {
 				n++
 			}
 		}
@@ -389,7 +506,7 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 	// 只清理「本轮 accounts.list 成功返回」的渠道；单个渠道失败不动它的账号。
 	for i := range tasks {
 		t := &tasks[i]
-		if t.reported == nil {
+		if t.reported == nil || t.ch == nil {
 			continue
 		}
 		if t.listEmpty {
@@ -425,8 +542,8 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 			})
 			s.Pool.Remove(uid)
 		}
-			n += len(dead) // 计入变更量，让调用方能感知发生了清理
-			if s.Log != nil {
+		n += len(dead) // 计入变更量，让调用方能感知发生了清理
+		if s.Log != nil {
 			s.Log.Infof("同步清理陈旧账号 %d 个（渠道 %s）", len(dead), t.ch.ID)
 		}
 	}
@@ -442,6 +559,13 @@ func (s *Server) countAccounts(channelID string) int {
 		}
 	}
 	return n
+}
+
+func flowConfig(s *Server, ch *config.ChannelConfig) map[string]any {
+	if ch == nil {
+		return map[string]any{}
+	}
+	return s.chCfg(ch)
 }
 
 // authFinish POST /api/auth/finish {flow_id, callback_url, values}
@@ -461,15 +585,15 @@ func (s *Server) authFinish(w http.ResponseWriter, r *http.Request) error {
 		return errf("登录流程不存在或已过期，请重新发起")
 	}
 	ch := s.Store.Channel(f.ChannelID)
-	if ch == nil {
+	if ch == nil && f.ChannelID != "" {
 		return errf("渠道已删除: %s", f.ChannelID)
 	}
 	if !s.hasCap(f.PluginID, "auth.finish") {
-		return errf("渠道 %s 不支持手工提交回调", ch.ID)
+		return errf("插件 %s 不支持手工提交回调", f.PluginID)
 	}
 	res, err := s.RT.Call(r.Context(), f.PluginID, "auth.finish", map[string]any{
 		"flow_id": body.FlowID, "callback_url": body.CallbackURL,
-		"values": body.Values, "config": s.chCfg(ch),
+		"values": body.Values, "config": flowConfig(s, ch),
 	})
 	if err != nil {
 		return errf("%v", err)
@@ -490,9 +614,9 @@ func (s *Server) authCancel(w http.ResponseWriter, r *http.Request) error {
 		writeJSON(w, map[string]any{"ok": true})
 		return nil
 	}
-	if ch := s.Store.Channel(f.ChannelID); ch != nil {
+	if ch := s.Store.Channel(f.ChannelID); ch != nil || f.ChannelID == "" {
 		_, _ = s.RT.Call(r.Context(), f.PluginID, "auth.cancel",
-			map[string]any{"flow_id": body.FlowID, "config": s.chCfg(ch)})
+			map[string]any{"flow_id": body.FlowID, "config": flowConfig(s, ch)})
 	}
 	forgetFlow(body.FlowID)
 	Logf("登录流程已取消: %s", body.FlowID)
