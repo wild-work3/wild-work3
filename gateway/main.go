@@ -32,7 +32,7 @@ import (
 	"wild-work3/main/rules/ruleset"
 )
 
-const gatewayVersion = "0.9.3"
+const gatewayVersion = "0.9.4"
 
 // protocolVersion 当前 IPC 协议版本（版本门比较基准，与 main/protocol 保持一致）。
 const protocolVersion = 1
