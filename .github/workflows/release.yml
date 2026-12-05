@@ -80,6 +80,8 @@ jobs:
           path: |
             dist/*.zip
             dist/*.sha256
+            dist/custom-api-*
+            dist/agent-*
             dist/wild-work3-*
           if-no-files-found: error
           retention-days: 7
