@@ -67,16 +67,14 @@ jobs:
         run: |
           set -euo pipefail
           os="${TARGET%%/*}"; arch="${TARGET##*/}"
-          # 三个包：main.zip（core + 两样板）+ 两个样板插件包，缺一不可
-          n=$(ls dist/*.zip 2>/dev/null | wc -l)
-          [ "$n" -eq 3 ] || { echo "期望 3 个 zip（main + custom-api + agent），实际 $n 个"; ls -l dist; exit 1; }
-          # 每个包名必须带平台后缀（W3-55）：同名会让后传的覆盖先传的
-          for z in dist/*.zip; do
-            case "$z" in
-              *"-$os-$arch.zip") ;;
-              *) echo "包名缺平台后缀: $(basename "$z")"; exit 1 ;;
-            esac
-          done
-          echo "ok: $(ls dist/*.zip | xargs -n1 basename | tr '\n' ' ')"
+          # main 是多文件 zip；两个样板是裸二进制（W3-83）。
+          main=(dist/main-*-$os-$arch.zip)
+          api=(dist/custom-api-*-$os-$arch)
+          agent=(dist/agent-*-$os-$arch)
+          if [ "$os" = windows ]; then api=(dist/custom-api-*-$os-$arch.exe); agent=(dist/agent-*-$os-$arch.exe); fi
+          [ "${#main[@]}" -eq 1 ] && [ -f "${main[0]}" ] || { echo "缺 main.zip"; exit 1; }
+          [ "${#api[@]}" -eq 1 ] && [ -f "${api[0]}" ] || { echo "缺 custom-api 裸资产"; exit 1; }
+          [ "${#agent[@]}" -eq 1 ] && [ -f "${agent[0]}" ] || { echo "缺 agent 裸资产"; exit 1; }
+          echo "ok: ${main[0]} ${api[0]} ${agent[0]}"
         env:
           TARGET: ${{ matrix.target }}

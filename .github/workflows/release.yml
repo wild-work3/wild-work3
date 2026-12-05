@@ -97,7 +97,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: 校验产物齐备（6 平台 × 3 包 + 6 个 gateway）
+      - name: 校验产物齐备（6 平台 × main.zip + 2 裸插件 + gateway）
         run: |
           set -euo pipefail
           ls -l dist
@@ -105,12 +105,12 @@ jobs:
           [ -n "$ver" ] || { echo "读不出 main.zip 版本号"; exit 1; }
           echo "VERSION=$ver" >> "$GITHUB_ENV"
           n_main=$(ls dist/main-"$ver"-*.zip | wc -l)
-          n_api=$(ls dist/custom-api-"$ver"-*.zip | wc -l)
-          n_agent=$(ls dist/agent-"$ver"-*.zip | wc -l)
-          n_gw=$(ls dist/wild-work3-* | wc -l)
+          n_api=$(find dist -maxdepth 1 -type f -name "custom-api-$ver-*-*" ! -name '*.sha256' | wc -l)
+          n_agent=$(find dist -maxdepth 1 -type f -name "agent-$ver-*-*" ! -name '*.sha256' | wc -l)
+          n_gw=$(find dist -maxdepth 1 -type f -name 'wild-work3-*-*' ! -name '*.sha256' | wc -l)
           [ "$n_main" -eq 6 ]  || { echo "期望 6 个 main.zip，实际 $n_main"; exit 1; }
-          [ "$n_api" -eq 6 ]   || { echo "期望 6 个 custom-api 包，实际 $n_api"; exit 1; }
-          [ "$n_agent" -eq 6 ] || { echo "期望 6 个 agent 包，实际 $n_agent"; exit 1; }
+          [ "$n_api" -eq 6 ]   || { echo "期望 6 个 custom-api 裸插件，实际 $n_api"; exit 1; }
+          [ "$n_agent" -eq 6 ] || { echo "期望 6 个 agent 裸插件，实际 $n_agent"; exit 1; }
           [ "$n_gw" -eq 6 ]    || { echo "期望 6 个 gateway 二进制，实际 $n_gw"; exit 1; }
           echo "产物齐备：main×$n_main custom-api×$n_api agent×$n_agent gateway×$n_gw"
 
@@ -126,4 +126,6 @@ jobs:
           [ "$tag" = "v$VERSION" ] || { echo "tag($tag) 与产物版本($VERSION) 不一致"; exit 1; }
           gh release view "$tag" >/dev/null 2>&1 || \
             gh release create "$tag" --title "$tag" --notes "WW3 主程序 $VERSION（gateway + core + 两个官方样板，6 平台）"
-          gh release upload "$tag" dist/*.zip dist/*.sha256 dist/wild-work3-* --clobber
+          assets=(dist/*.zip dist/*.sha256)
+          while IFS= read -r file; do assets+=("$file"); done < <(find dist -maxdepth 1 -type f \( -name 'custom-api-*-*' -o -name 'agent-*-*' -o -name 'wild-work3-*-*' \) ! -name '*.sha256' | sort)
+          gh release upload "$tag" "${assets[@]}" --clobber
