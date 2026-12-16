@@ -91,6 +91,16 @@ func (a *application) init() error {
 		return fmt.Errorf("打开流水失败: %w", err)
 	}
 	cfg := st.Get()
+	// 调试级别（W3-87 三级）：**不在 core 读配置**。它由入口 gateway 决定并导出到
+	// WW3_TRACE，core 作为子进程继承同一个环境变量（envTraceLevel 的初值），
+	// 再由 debugEnv() 下发给每个插件子进程。
+	//
+	// 这里曾加过一段「core 自己读 config.json」的逻辑，引用了 gateway 段才有的
+	// TraceLevel/Debug/Trace 字段——core 段从来没有这些键，编译都过不去，已删除。
+	// 契约：CLI(--trace) / WW3_TRACE 是唯一入口，一次开启全链生效。
+	if lvl := cli.TraceLevelOf(); lvl != cli.TraceOff {
+		a.log.Infof("调试级别=%s（继承自入口环境变量）", lvl.String())
+	}
 	p := pool.New(time.Duration(nz(cfg.CoolSecondsSoft, 60))*time.Second, time.Duration(nz(cfg.CoolSecondsHard, 43200))*time.Second)
 	// 连续错误计数冷却（旧版 err_threshold / err_cooldown）：默认 3 次 / 10m。
 	p.Configure(cfg.Cooling())
@@ -251,7 +261,13 @@ func (a *application) runServe() {
 	a.startScheduler()
 	// 启动即背景暖一遍「运行统计」的多插件聚合（W3-77）。
 	// 用户定案：core 常驻，高频聚合数据不能纯 lazy——否则第一次点运行统计要等 300ms 且每次刷新重跑。
-	a.srv.ScheduleStatsWarm(1, 7)
+	// 注意：统计暖机必须跑在模型预取之前（两者共享全局 4 并发闸门，同时开跑会把统计挤到
+	// ~760ms——e2e 实测；模型预取 23 条目会把 4 个槽占满）。
+	a.srv.ScheduleStatsWarmThen(func() {
+		// 统计暖完后再起模型预取（W3-93）：查模型列表是纯读操作，不该由它承担拉取；
+		// 拉取归这里与手动「刷新」。缓存未就绪时查询返回「仅 ID」，不等待。
+		a.srv.ScheduleModelsWarm()
+	}, 1, 7)
 
 	httpSrv := &http.Server{Addr: a.listenAddr(), Handler: a.srv.Handler()}
 	go func() {
@@ -286,10 +302,9 @@ func (a *application) runStdioOnly() {
 	}
 	defer a.led.Close()
 	a.syncAccounts()
-	// 注意：不在启动时补刷新模型清单（W3-42：构建/预置不打真实上游，models 刷新留给运行期 UI）；
-	// 费率页打开时对空渠道懒刷新（web/app.js loadFees）。
 	a.startScheduler()
-	a.srv.ScheduleStatsWarm(1, 7) // 与 serve 一致：聚合数据不纯 lazy（W3-77）
+	// 与 serve 一致：先统计暖机（W3-77），暖完再起模型预取（W3-93）。
+	a.srv.ScheduleStatsWarmThen(func() { a.srv.ScheduleModelsWarm() }, 1, 7)
 	a.serveIPC()
 	a.stopPlugins()
 }

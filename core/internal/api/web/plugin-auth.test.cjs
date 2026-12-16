@@ -21,9 +21,16 @@ function harness() {
     safe: (p) => p, toast() {}, setInterval() {}, clearInterval() {},
     api: async (url, opts) => {
       calls.push([url, opts]);
-      if (url === '/core/channels') return [{ channel_id: 'old', plugin_id: 'old', enabled: true, add_accounts: true, capabilities: ['auth.begin'] }];
+      if (url === '/core/channels') return [
+        { channel_id: 'old', plugin_id: 'old', enabled: true, capabilities: ['auth.begin'] },
+        { channel_id: 'wb-cn', plugin_id: 'wb', enabled: true, capabilities: ['auth.begin'] },
+        { channel_id: 'wb-global', plugin_id: 'wb', enabled: true, capabilities: ['auth.begin'] },
+        { channel_id: 'anon', plugin_id: 'anon', enabled: true, anonymous: true, capabilities: ['auth.begin'] },
+      ];
       if (url === '/core/plugins') return [
         { plugin_id: 'old', installed: true },
+        { plugin_id: 'wb', installed: true, capabilities: ['auth.begin'] },
+        { plugin_id: 'anon', installed: true, capabilities: ['auth.begin'] },
         { plugin_id: 'hook', name: '<Hook>', installed: true, capabilities: ['auth.begin'] },
         { plugin_id: 'missing', installed: false, capabilities: ['auth.begin'] },
       ];
@@ -40,6 +47,22 @@ function harness() {
   vm.runInContext('function renderLoginMethods() {} function renderLoginFlow() {} function schedulePoll() {} function loginStatus() {}', context);
   return { context, node, calls };
 }
+
+test('one button per channel instance: multi-channel plugin gets N buttons, anonymous gets none', async () => {
+  const { context, node } = harness();
+  await vm.runInContext('loadChannelButtons()', context);
+  const html = node('#accountAddButtons').innerHTML;
+  // 同一插件的两个渠道实例 = 两个按钮（旧版布局），不是「每种登录方式一个」也不是「每插件一个」
+  assert.match(html, /data-add-channel="wb-cn"/);
+  assert.match(html, /data-add-channel="wb-global"/);
+  // 有渠道实例的插件**不**另开插件级凭据按钮（那正是按钮爆炸的来源）
+  assert.doesNotMatch(html, /data-add-plugin="wb"/);
+  assert.doesNotMatch(html, /data-add-plugin="old"/);
+  // 匿名实例装上即可用，不出「添加账号」按钮
+  assert.doesNotMatch(html, /data-add-channel="anon"/);
+  // 无渠道实例的插件仍保留唯一入口
+  assert.match(html, /data-add-plugin="hook"/);
+});
 
 test('channel-less installed auth plugin has its own entry and plugin_id flow; channel flow stays intact', async () => {
   const { context, node, calls } = harness();

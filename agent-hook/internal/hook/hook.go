@@ -16,7 +16,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"wild-work3/main/agent-hook/internal/guard"
@@ -39,7 +38,7 @@ const PluginID = "agent"
 func Manifest() meta.Manifest {
 	return meta.Manifest{
 		ID:      PluginID,
-		Name:    "Agent 拦截器（死循环守卫 + 工具总线）",
+		Name:    "Agent 拦截器（死循环守卫 + 工具管理）",
 		Version: "0.9.5",
 		Protocol: meta.ProtocolRng{
 			Min: 1,
@@ -51,27 +50,20 @@ func Manifest() meta.Manifest {
 			MaxWorkers:   8,
 		},
 		Capabilities: meta.Capabilities{
-			Control:      []string{"config.schema", "config.get", "guard.check", "ping", "health.check"},
+			Control:      []string{"config.schema", "config.get", "ping", "health.check"},
 			Conversation: []string{"hook.stream"},
 		},
-		// 工具总线（W3-66/W3-67）：只包既有控制面方法，默认关（需在面板人审开启）。
-		Tools: []meta.Tool{{
-			ID:          "check-text",
-			Description: "用当前阈值检测一段文本是否会触发死循环守卫（不中断任何生成，纯离线判定）。",
-			Params:      json.RawMessage(`{"type":"object","properties":{"text":{"type":"string","description":"要检测的文本"},"watch":{"type":"string","enum":["reasoning","text","both"],"description":"只检测哪类增量，缺省 reasoning"}},"required":["text"]}`),
-			Method:      "guard.check",
-			Output:      "json",
-		}},
 		Icon:        "hook",
 		Color:       "#faad14",
 		Description: "检测思考链死循环（机械复读/空转），命中即中断生成并向下游报错。",
-		// UI slot（W3-66/W3-79）：贡献一个**主面板仪表盘**，内容是工具总线的开关与调用台账。
-		// 配置也放这个页面（不注册 settings slot）。
+		// 主面板保留工具管理；防癫与 sanitize 规则在独立设置页。
 		// 标题叫「插件工具管理」而不是「Agent 工具」：它管的是**所有插件声明的 tools[]**
 		// （不限于本插件），且名字与旁边的「插件管理」（装卸插件）要能区分——
 		// 前者管工具开关与调用台账，后者管插件装卸。
 		UI: &meta.UI{Main: []meta.Slot{{
 			ID: "agent", Title: "工具管理", Entry: "index.html",
+		}}, Settings: []meta.Slot{{
+			ID: "agent-settings", Title: "防癫与脱敏", Entry: "settings.html",
 		}}},
 	}
 }
@@ -185,57 +177,8 @@ func (d *Daemon) Registry() *plugin.Registry {
 		}
 		return raw, nil
 	})
-	// guard.check：工具总线的落地点（W3-66）。纯离线判定，不碰上游、不中断生成。
-	r.Handle("guard.check", d.check)
 	r.HandleDuplex("hook.stream", d.Stream)
 	return r
-}
-
-// check 是 guard.check 的实现：把一段文本按「行 + 增量」喂给守卫，回命中信息。
-//
-// 与 hook.stream 共用同一套 guard 算法与阈值（同一份 cfg），因此用它预演不会与
-// 真实拦截行为不一致。分片方式默认按行（文本末尾无换行时也算最后一行）。
-func (d *Daemon) check(ctx context.Context, p jsonl.RawMessage) (jsonl.RawMessage, *jsonl.ErrObj) {
-	var in struct {
-		Text   string          `json:"text"`
-		Watch  string          `json:"watch"`
-		Config json.RawMessage `json:"config,omitempty"`
-	}
-	if err := json.Unmarshal(p, &in); err != nil {
-		return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "params 不是合法 JSON: %v", err)
-	}
-	if strings.TrimSpace(in.Text) == "" {
-		return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "text 不能为空")
-	}
-	cfg, _ := parseConfig(p)
-	if in.Config != nil {
-		if c, _ := parseConfig(in.Config); c.Enabled {
-			cfg = c // 显式 config 优先（便于面板用未保存的阈值预演）
-		}
-	}
-	g := guard.New(cfg.guardConfig())
-
-	// 按行喂（与流式 reasoning.delta 逐行追加的形态一致）
-	var lines int
-	var hit *guard.Hit
-	for _, ln := range strings.SplitAfter(in.Text, "\n") {
-		if ln == "" {
-			continue
-		}
-		lines++
-		if h := g.Push(ln); h != nil {
-			hit = h
-			break
-		}
-	}
-	if hit == nil {
-		hit = g.Mark()
-	}
-	out := map[string]any{"lines": lines, "hit": hit != nil}
-	if hit != nil {
-		out["kind"], out["reason"], out["detail"] = hit.Kind, hit.Reason, hit.Detail
-	}
-	return mustJSON(out), nil
 }
 
 // Stream 是 hook.stream 的实现：把上游事件逐条过一遍守卫，原样转发；

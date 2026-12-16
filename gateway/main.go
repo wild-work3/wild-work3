@@ -143,11 +143,20 @@ func main() {
 	// 先建配置存储，再算监听与 core 地址：W3-37 定案 2 把「core 听哪里」的决定权交给 gateway，
 	// gateway 不再读 core 的配置段（原 readCoreBase/listenOf 已删，顺带消掉「gateway 必须抢先迁移 core 段」的时序 hack）。
 	cfgStore := newGWConfig(data) // 可热更新的 gateway 配置（管理口令/API Key/监听/core_listen）
-	// 调试级别（W3-87 三级）由启动快照决定；PUT 仅持久化，重启后才传给 core/plugin。
-	// 命令行 `--trace <level>` 已在 cli.Parse 里生效，此时若配置也是非 off 则以配置为准
-	// （用户点面板就是明确意图）；但 CLI 显式给了级别时不覆盖它（CLI > 配置）。
-	if lvl := cfgStore.Get().traceLevel(); lvl != cli.TraceOff && cli.TraceLevelOf() == cli.TraceOff {
-		cli.SetTraceLevel(lvl)
+	// 调试级别（W3-87 三级）：**入口唯一决定**，然后 export 给子进程。
+	//
+	// 优先级（用户定案）：
+	//	CLI `--trace <level>`  >  config.json 的 trace_level  >  环境变量 WW3_TRACE
+	//
+	// · CLI 显式给了（TraceFromCLI）——最高，不被动。
+	// · 否则以配置为准——**包括 off**：配置写 off 时必须能盖掉环境里残留的
+	//   WW3_TRACE=verbose，否则用户点了「关闭」还永远 verbose 落明文凭据
+	//   （旧写法 `if lvl != TraceOff` 就漏了这一路）。
+	// · 配置没写（空/缺失）—— 保留环境变量/CLI 的取值（即入口透传）。
+	if !cli.TraceFromCLI() {
+		if g := cfgStore.Get(); g.TraceLevel != "" || g.Trace || g.Debug {
+			cli.SetTraceLevel(g.traceLevel())
+		}
 	}
 
 	// 监听地址：命令行 > 配置文件 > 默认
@@ -198,7 +207,8 @@ func main() {
 
 	h := &v1.Handler{IPC: coreIPC, KeyFn: func() string { return cfgStore.Get().APIKey }, CoreBase: coreBase,
 		Version: map[string]string{"gateway": gatewayVersion},
-		Trace:   cli.Trace(data, "gateway")} // WW3_TRACE=1 时落请求/响应（W3-59）
+		Trace:   cli.Trace(data, "gateway"), // WW3_TRACE=1 时落请求/响应（W3-59）
+		Log:     log} // /v1/models 取不到某些渠道时记一条，避免"静默缺模型"
 
 	st := store.New(plugins)
 	gws := &gw.Server{Store: st, Version: map[string]string{"gateway": gatewayVersion, "protocol": strconv.Itoa(protocolVersion)},

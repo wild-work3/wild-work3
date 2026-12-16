@@ -704,9 +704,10 @@ func (s *Server) RefreshAllAccountsAsync() <-chan struct{} {
 		targets = append(targets, target{ch: *ch, remote: orDefault(ac.RemoteUID, ac.UID)})
 	}
 	jobs := make([]runtime.Job, 0, len(targets))
-	for _, t := range targets {
+	for i := range targets {
+		t := targets[i]
 		jobs = append(jobs, runtime.Job{PluginID: t.ch.PluginID, Group: t.ch.ID, Method: "accounts.refresh",
-			Params: map[string]any{"uid": t.remote, "config": t.ch.Config}})
+			Params: map[string]any{"uid": t.remote, "config": s.chCfg(&targets[i].ch)}})
 	}
 	go func() {
 		defer close(done)
@@ -804,7 +805,7 @@ func (s *Server) accountOne(w http.ResponseWriter, r *http.Request) error {
 	pluginID := acct.ChannelID
 	var chConfig map[string]any
 	if ch := s.Store.Channel(acct.ChannelID); ch != nil {
-		pluginID, chConfig = ch.PluginID, ch.Config
+		pluginID, chConfig = ch.PluginID, s.chCfg(ch)
 	}
 	// 回传插件控制面时必须用插件侧原始 uid（core 内部主键掺了渠道 ID）
 	remoteUID := orDefault(acct.RemoteUID, uid)

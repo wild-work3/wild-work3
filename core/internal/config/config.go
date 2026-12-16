@@ -31,14 +31,25 @@ type ChannelConfig struct {
 	PluginVersion string `json:"plugin_version,omitempty"`
 }
 
-// EffectiveConfig 返回「下发给插件的配置」= 渠道配置 + core 级代理注入（W3-73）。
+// EffectiveConfig 返回「下发给插件的渠道配置」= 渠道配置 + core 级代理注入。
 //
-// 为什么必须在 core 注入而不是让插件自己找：插件的 `--data` 是共享数据根，它看不到 core 段的
-// proxy；而 `core.proxy` 在此前是个死字段（零消费点），用户配了等于没配。
-// 语义（用户定案）：
-//   - 仅当 proxyEnabled && proxy != "" 才注入；
-//   - 渠道自己显式配了 proxy 时以渠道为准（空串视为未设置）；
-//   - 是否用、怎么用由插件决定，core 只负责「把值送到」，不判断插件支不支持。
+// 语义定位（用户定案）：core.proxy 是**建议性的备用通道**——只代表「用户提供并启用了
+// 备用出口」，**用不用、怎么用由插件自己决定**。core 不替插件做任何出站决策（它控制
+// 不了子进程的 TCP 连接），只负责把值送到。
+//
+// 插件侧应当自行实现「优先直连，直连失败再尝试备用通道」（入口可以是同一次请求内重放，
+// 也可以是按上游/模型学习后长期改走代理）；目前 workbuddy / raccoon / qoder 已如此实现，
+// 其余插件仍会被动地把 proxy 套到 Transport 上（旧行为，后续按批次迁移）。
+//
+// 为什么不能把代理一股儿脑套给所有渠道：实测同一份 491KB 真实请求体，仅改代理——
+//
+//	直连 2541ms  vs  经代理 21736ms（慢 8.5 倍）
+//
+// 国内渠道直连本来更快；对话请求体常 500~700KB，代理上行 ~15KB/s 就把「首字延迟」
+// 拖成几十秒（统计日志里首帧时刻≈总耗时、首帧后 0.9s 内全部帧到齐，就是这一形态）。
+//
+// 保留参数：调用点（chCfg / route.channelConfigJSON）保持一致签名；渠道自己显式配了
+// proxy 时以渠道为准（空串视为未设置）。
 func (ch *ChannelConfig) EffectiveConfig(proxy string, proxyEnabled bool) map[string]any {
 	n := len(ch.Config)
 	inject := proxyEnabled && proxy != ""
@@ -115,8 +126,12 @@ type Config struct {
 	ErrCooldownSeconds int `json:"err_cooldown_seconds,omitempty"` // 默认 600
 	// ErrThreshold 触发 ErrCooldownSeconds 的连续错误次数（旧版 err_threshold）。
 	ErrThreshold int `json:"err_threshold,omitempty"` // 默认 3
-	// Proxy 是保留的备用出口 URL；插件进程自行发起上游请求，core 无法替它切换出口。
-	// ProxyEnabled 仅表示用户允许将来使用备用出口，不会触发流式请求重放。
+	// Proxy 是**建议性的备用上游通道**（单一代理地址）。core 只把它透传给插件（具体用法
+	// 由插件决定），不代做任何出站决策：插件进程自己发起上游请求，core 控制不了它的 TCP 连接。
+	// 已按此语义实现的渠道（workbuddy / raccoon / qoder）会**优先直连**，只有直连失败才
+	// 尝试备用通道；其余插件仍是把 proxy 直接套到 Transport（旧行为，按批迁移）。
+	// 实测：把代理无条件用在所有请求上会让国内渠道慢 8.5 倍（491KB 请求体 2541ms→21736ms）。
+	// 空串或 ProxyEnabled=false = 用户未提供备用通道。
 	Proxy        string `json:"proxy,omitempty"`
 	ProxyEnabled bool   `json:"proxy_enabled"`
 	// DailyGrantAt 每日额度发放时刻（UTC+8 墙钟 "HH:MM"）。非空时硬冷却（402/余额不足）

@@ -86,20 +86,42 @@ func putChannelStats(days int, v map[string]any) {
 // 顺手把「运行统计」页要的多插件聚合也拉好，用户第一次点开就是毫秒级。
 // 单个插件卡住只让该渠道缺一行，不影响其它渠道与 core 就绪。
 func (s *Server) ScheduleStatsWarm(days ...int) {
+	s.scheduleStatsWarm(nil, days...)
+}
+
+// ScheduleStatsWarmThen 同 ScheduleStatsWarm，另在所有窗口暖完后调 onDone。
+// 用于「先统计暖机、完成后再起模型预取」：两者共享全局 4 并发闸门，
+// 同时开跑会把统计挤到 ~760ms（e2e 实测），而运行统计页首访要求命中暖机缓存。
+func (s *Server) ScheduleStatsWarmThen(onDone func(), days ...int) {
+	s.scheduleStatsWarm(onDone, days...)
+}
+
+// scheduleStatsWarm 同 ScheduleStatsWarm，另在所有窗口暖完后调 onDone（可为 nil）。
+//
+// 为什么需要 onDone：模型预取（23 个条目）与统计暖机共享全局 4 并发闸门，
+// 同时开跑会把统计挤到 ~760ms（e2e 实测），而「运行统计」页首访要求命中暖机缓存。
+// 调顺序 = 先统计、暖完再起模型预取。仍全部异步，不阻塞 core 就绪。
+func (s *Server) scheduleStatsWarm(onDone func(), days ...int) {
 	if len(days) == 0 {
 		days = []int{7} // 面板缺省窗口
 	}
+	var wg sync.WaitGroup
 	for _, d := range days {
 		if d <= 0 {
 			d = 7
 		}
+		wg.Add(1)
 		go func(d int) {
+			defer wg.Done()
 			if s.Store == nil || s.RT == nil {
 				return // 同上：构造不完整的测试 Server 上不跑真实聚合
 			}
 			v := s.buildChannelStats(d)
 			putChannelStats(d, v)
 		}(d)
+	}
+	if onDone != nil {
+		go func() { wg.Wait(); onDone() }()
 	}
 }
 

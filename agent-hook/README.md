@@ -1,11 +1,12 @@
 # agent-hook（官方拦截器样板）
 
-`manifest.id = agent`，注册到 `hook` / `dashboard` / `tool` 三个插槽（插件无 `kind` 分类）。**一个插件承担两件事**（W3-69：原 `loopguard-hook` 已整体合并进来，不再有独立插件）：
+`manifest.id = agent`，注册到 `hook` / `dashboard` / `settings` 三个插槽（插件无 `kind` 分类）。原 `loopguard-hook` 已合并进来：
 
 1. **思考链死循环守卫**：在归一化事件流里检测重复与空转，命中后返回 `reasoning_loop` 错误；终止事件由 core 统一发出，不伪造成功结束。
-2. **工具总线仪表盘**（`manifest.ui.main = [{id:"agent", title:"插件工具管理"}]`）：主面板上的一个标签，内容是**工具开关**与**调用台账**。它本身也声明了一个工具 `check-text`（→ 控制面方法 `guard.check`，纯离线判定）。
+2. **工具管理主面板**（`ui.main` → `index.html`）：显示所有插件的工具开关与调用台账。本插件不再声明 `check-text` 工具或 `guard.check` 方法。
+3. **设置页**（`ui.settings` → `settings.html`）：防癫开关读写 `/core/config` 的 `loop_guard`（默认禁用）；sanitize 用户覆盖规则读取 `/core/config/rules` 的默认/生效规则作差，保存到该端点后调用 `/gw/rules/reload`。不把整份生效规则当用户配置回写；清空输入恢复默认。
 
-core 为每次对话按需拉起独立进程，插件只通过 stdio 的 `hook.stream` 双向流通信；**不依赖**任何渠道插件。UI 走 `serve` 命令（回环 HTTP，由 gateway 反代 `/ext/agent/*`）。
+core 为每次对话按需拉起独立进程，插件只通过 stdio 的 `hook.stream` 双向流通信；**不依赖**任何渠道插件。UI 走 `serve` 命令（回环 HTTP，由 gateway 反代 `/ext/agent/*`）；页面资源使用相对路径，配置请求走宿主 `/core/*`、`/gw/*`。独立直连插件端口时管理 API 不可用。
 
 ## 获取与构建
 

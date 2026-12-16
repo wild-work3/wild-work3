@@ -174,7 +174,7 @@ func (s *Server) refreshCreditsOne(ctx context.Context, channelID, uid, remoteUI
 	c, cancel := context.WithTimeout(ctx, time.Minute)
 	defer cancel()
 	res, err := s.RT.Call(c, ch.PluginID, "accounts.resource_detail",
-		map[string]any{"uid": remoteUID, "config": chConfig})
+		map[string]any{"uid": remoteUID, "config": s.chCfg(ch)})
 	if err != nil {
 		Logf("账号 %s 签到后刷新额度失败: %v", uid, err)
 		return

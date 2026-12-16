@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -274,16 +273,23 @@ func checkFileName(s string) error {
 		return fmt.Errorf("file 只能是文件名，不能含路径: %q", s)
 	}
 	// W3-58：允许裸二进制（单二进制插件）与 .zip（多文件/解释器插件）。
-	// 只要扩展名是「可执行/包」这一类，就不再要求必须打 zip。
+	//
+	// ⚠ 不能用「扩展名白名单」：发布资产名天然带版本号（`<id>-<ver>-<os>-<arch>`），
+	// `chatgpt-2.0.2-linux-arm64` 的 filepath.Ext 是 `.2-linux-arm64`——点号是版本的一部分，
+	// 不是扩展名。按白名单判定会把这类合法裸二进制整条丢掉（该平台的包静默消失）。
+	// 改为**黑名单**：只拒绝明确不是可执行体的已知后缀，其余放行。
 	low := strings.ToLower(t)
-	switch {
-	case strings.HasSuffix(low, ".zip"),
-		strings.HasSuffix(low, ".exe"), strings.HasSuffix(low, ".bat"), strings.HasSuffix(low, ".cmd"),
-		strings.HasSuffix(low, ".sh"),
-		filepath.Ext(low) == "": // 无后缀（Linux/macOS 原生二进制）
-		return nil
+	for _, bad := range []string{
+		".md", ".txt", ".json", ".yaml", ".yml", ".toml", ".ini",
+		".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp",
+		".gz", ".tar", ".tgz", ".xz", ".bz2", ".7z", ".rar", ".tar.gz",
+		".sha256", ".sig", ".asc", ".pem", ".crt",
+	} {
+		if strings.HasSuffix(low, bad) {
+			return fmt.Errorf("file 不能是文档/素材/中间产物，必须是裸可执行文件或 .zip 包: %q", s)
+		}
 	}
-	return fmt.Errorf("file 必须是裸可执行文件或 .zip 包: %q", s)
+	return nil
 }
 
 // NormalizeRepo 把 `https://github.com/o/r` / `github.com/o/r` / `o/r` 统一成 `o/r`。

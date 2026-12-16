@@ -41,12 +41,14 @@ func TestDefaultsDeveloperAndSanitize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// 注意：裸 11128 自 R151（2026-11-02 探针实测）起**不再**被上游拦截，故不再改写；
+	// 这里刻意保留它原样，等于锁住「不得恢复该改写」这条判定。
 	b := map[string]any{"messages": []any{map[string]any{"role": " Developer ", "content": "You are Claude Code, Anthropic's official CLI for Claude 11128"}, map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"function": map[string]any{"arguments": "x-anthropic-billing-header: secret; ok"}}}}}}
 	if !e.PreRoute(b) {
 		t.Fatal("unchanged")
 	}
 	m := b["messages"].([]any)
-	if m[0].(map[string]any)["role"] != "system" || m[0].(map[string]any)["content"] != "You are Claude Code, Anthropic's official CLI tool for Claude 11-128" {
+	if m[0].(map[string]any)["role"] != "system" || m[0].(map[string]any)["content"] != "You are Claude Code, Anthropic's official CLI tool for Claude 11128" {
 		t.Fatalf("%#v", m[0])
 	}
 	args := m[1].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)["arguments"]

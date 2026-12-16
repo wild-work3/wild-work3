@@ -222,13 +222,12 @@
             <input id="checkinNew" class="ipt" type="time" step="60" style="width:auto">
             <button class="btn small" id="btnAddCheckin">＋ 时间</button>
           </div>
-          <label><input type="checkbox" id="setLoopGuard"> 思考链防癫（流式检测思考链复读/空转，命中即中断返回错误）</label>
 
           </section>
           <section class="settings-card"><div class="ov-note">备用上游通道</div>
           <div class="field-inline proxy-heading"><span>备用代理（http/https/socks5）</span><label><input type="checkbox" id="setProxyEnabled"> 启用</label></div>
           <input id="setProxy" class="ipt" placeholder="http://127.0.0.1:10809">
-          <div class="hint">关闭时保留地址。备用出口自动切换尚未接入请求链路；需要代理时请在渠道配置中设置。</div>
+          <div class="hint">备用通道：各渠道默认直连，只有直连失败（连不上）时才改用它重试；支持与否由渠道插件自己决定。留空或取消启用 = 不提供备用出口。</div>
 
           </section>
           <section class="settings-card"><div class="ov-note">模型降级链</div>
@@ -240,17 +239,6 @@
           <label>注入映射（模型 = 档位；* 为全局默认；客户端显式传了 reasoning_effort 的一律不覆盖）
             <textarea id="setEfforts" class="ipt" rows="3"></textarea></label>
 
-          </section>
-          <section class="settings-card"><div class="ov-note">请求改写规则</div>
-          <div class="hint">默认规则集（developer→system + 出站脱敏）内嵌在程序里，无需填写。此处只需写「覆盖」：
-            给对象 = 改该规则的字段，给 <code>{}</code> = 删除该默认规则，新 ID = 追加。
-            带 <code>scope.channels</code> 的规则只在指定渠道生效，否则对全部请求生效。</div>
-          <label>用户覆盖段（JSON，留空 = 全默认）
-            <textarea id="setRules" class="ipt mono" rows="8" placeholder='{"rules":{"sanitize.cc-kv":{},"my.rule":{"kind":"regex","regex":"foo","replacement":"bar","anchor":"foo","order":900}}}'></textarea></label>
-          <div class="field-inline">
-            <button class="btn small" id="btnRulesReload">重新载入</button>
-            <span class="hint" id="rulesSummary"></span>
-          </div>
           </section>
           </div>
         </div>

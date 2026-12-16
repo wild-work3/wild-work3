@@ -184,14 +184,20 @@ func TestPickVersion(t *testing.T) {
 func TestCheckFileName(t *testing.T) {
 	// file 会被直接拼进下载 URL（repo + version + file），所以只收纯文件名。
 	// W3-58：允许裸二进制（单二进制插件）与 .zip（多文件/解释器插件）。
+	// 带版本号点号的裸二进制是**真实发布资产名**（`<id>-<ver>-<os>-<arch>`）：
+	// `chatgpt-2.0.2-linux-arm64` 的 filepath.Ext 是 ".2-linux-arm64"，
+	// 按扩展名白名单判定会把整条 version 静默丢掉（该平台包从商店消失）。
 	for _, ok := range []string{"workbuddy-1.4.2.zip", "demo.zip", "A-1.0.ZIP",
-		"workbuddy-ext.exe", "agent-hook", "run.cmd", "app.sh"} {
+		"workbuddy-ext.exe", "agent-hook", "run.cmd", "app.sh",
+		"chatgpt-2.0.2-linux-arm64", "chatgpt-2.0.2-darwin-amd64",
+		"main-0.9.2-windows-amd64.exe", "kilo-1.0.1-linux-amd64"} {
 		if err := checkFileName(ok); err != nil {
 			t.Fatalf("%q 应合法: %v", ok, err)
 		}
 	}
 	for _, bad := range []string{"", "  ", " demo.zip", "demo.zip ", "../demo.zip", "sub/demo.zip",
-		`sub\demo.zip`, ".", "..", "demo.tar.gz", "demo.json", "README.md"} {
+		`sub\demo.zip`, ".", "..", "demo.tar.gz", "demo.json", "README.md",
+		"notes.txt", "icon.png", "checksums.sha256"} {
 		if err := checkFileName(bad); err == nil {
 			t.Fatalf("%q 应被拒", bad)
 		}

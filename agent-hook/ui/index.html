@@ -1,9 +1,22 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-mode="dark">
+<html lang="zh-CN" data-mode="dark" data-accent="blue">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>插件工具管理</title>
+<!-- 主题预置必须在样式表之前：读宿主写的 localStorage['ww3.theme']（同源可读），
+     否则首屏会闪一下错误配色。宿主切主题时由 app.js 的 storage / message 两条事件跟随。 -->
+<script>
+(function () {
+  try {
+    var t = JSON.parse(localStorage.getItem('ww3.theme') || '{}');
+    var dark = t.mode === 'dark' || (t.mode !== 'light' && !window.matchMedia('(prefers-color-scheme: light)').matches);
+    var el = document.documentElement;
+    el.setAttribute('data-mode', dark ? 'dark' : 'light');
+    el.setAttribute('data-accent', t.accent || 'blue');
+  } catch (e) { /* 存储被禁也能用，只是不跟自动主题 */ }
+})();
+</script>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,10 +31,15 @@
 
 <section class="card">
   <div class="card-hd">
-    <h2>工具开关</h2>
-    <p class="hint">默认全部关闭。开启后 agent 才能通过 <code>POST /tools/&lt;插件&gt;/&lt;工具&gt;</code> 调用。</p>
+    <h2>按插件分组的工具</h2>
+    <p class="hint">
+      每个插件一个入口 <code>GET /tools/&lt;插件&gt;</code>（列出该插件全部已启用工具），
+      单个工具详情走 <code>GET /tools/&lt;插件&gt;/&lt;工具&gt;</code>，执行走
+      <code>POST /tools/&lt;插件&gt;/&lt;工具&gt;</code>。
+      工具默认全部关闭，开启后 agent 才能调用。
+    </p>
   </div>
-  <div id="toolList" class="tools">加载中…</div>
+  <div id="tree" class="tree">加载中…</div>
 </section>
 
 <section class="card">
@@ -41,7 +59,7 @@
   <div id="recent" class="table"></div>
 </section>
 
-<footer class="ft">agent-hook · 插件工具总线（W3-66/W3-79）</footer>
+<footer class="ft">agent-hook · 插件工具总线（W3-66/W3-79/W3-91）</footer>
 </div>
 <script src="app.js"></script>
 </body>

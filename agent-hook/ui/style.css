@@ -1,31 +1,54 @@
-/* loopguard-hook 仪表盘样式。
+/* agent-hook（插件工具管理）面板样式。
  *
- * 自包含（W3-61 红线）：不引外部字体/图标库，颜色走本文件的 CSS 变量，
- * 由宿主经 postMessage 广播主题时切 data-mode（内容页有独立文档，变量不共享）。
- * 背景必须是**实色**——iframe 画布默认白色，transparent 会在暗色主题下露白。
+ * 自包含（W3-61 红线）：不引外部字体/图标库，颜色走本文件的 CSS 变量。
+ * 主题令牌与 core / gateway / 插件内容页**对齐**（W3-79/W3-90）：
+ *   - data-mode 由预置脚本在样式表之前写入（见 index.html 内联脚本）；
+ *   - data-accent 跟随宿主强调色（同一套 accent 表，见 accent-override 段）；
+ *   - 背景必须**实色**——iframe 画布默认白色，transparent 会在暗色主题下露白。
+ * 改令牌请与 main/gateway/web/page.css、main/core/internal/api/web/style.css、
+ * chatgpt-cli / chatglm-cli 的 dash 样式同步。
  */
 :root {
-  --bg: #14161a; --panel: #1c1f26; --panel2: #23272f;
-  --fg: #e6e8eb; --muted: #8b939e; --line: #2c313a;
-  --ok: #3fb950; --err: #f85149; --warn: #d29922; --accent: #58a6ff;
+  color-scheme: dark;
+  --bg: #0f1115; --panel: #171a21; --panel2: #1e222b; --panel3: #242a36;
+  --border: #2a2f3a; --border-strong: #3a4252;
+  --text: #e6e6e6; --text-2: #b9c0cd; --muted: #8b93a3;
+  --primary: #5B8FF9; --primary-strong: #3f77e8; --primary-soft: rgba(91, 143, 249, .16);
+  --warn: #FA8C16; --ok: #52C41A; --danger: #FF4D4F;
+  --shadow: 0 10px 30px rgba(0, 0, 0, .45);
 }
 html[data-mode="light"] {
-  --bg: #f6f7f9; --panel: #ffffff; --panel2: #f0f2f5;
-  --fg: #1f2328; --muted: #656d76; --line: #d8dee4;
-  --ok: #1a7f37; --err: #cf222e; --warn: #9a6700; --accent: #0969da;
+  color-scheme: light;
+  --bg: #f4f6f9; --panel: #ffffff; --panel2: #f3f5f8; --panel3: #e9edf3;
+  --border: #dfe4ec; --border-strong: #c6cedb;
+  --text: #1e2430; --text-2: #454d5e; --muted: #7b8396;
+  --warn: #d97706; --ok: #16a34a; --danger: #dc2626;
+  --shadow: 0 10px 30px rgba(35, 45, 65, .16);
 }
+/* 强调色：与宿主/core 同一张表（改一处请各处同步） */
+[data-accent="blue"]   { --primary: #5B8FF9; --primary-strong: #3f77e8; --primary-soft: rgba(91, 143, 249, .16); }
+[data-accent="violet"] { --primary: #9254DE; --primary-strong: #7b3fca; --primary-soft: rgba(146, 84, 222, .16); }
+[data-accent="green"]  { --primary: #2FB344; --primary-strong: #23913a; --primary-soft: rgba(47, 179, 68, .16); }
+[data-accent="cyan"]   { --primary: #13A8C2; --primary-strong: #0d8ba2; --primary-soft: rgba(19, 168, 194, .16); }
+[data-accent="orange"] { --primary: #F5822B; --primary-strong: #d96c1a; --primary-soft: rgba(245, 130, 43, .16); }
+[data-accent="rose"]   { --primary: #EB2F96; --primary-strong: #c91f7d; --primary-soft: rgba(235, 47, 150, .16); }
+[data-accent="slate"]  { --primary: #7C8798; --primary-strong: #667080; --primary-soft: rgba(124, 135, 152, .16); }
+
 * { box-sizing: border-box; }
+/* 任何自带 display 的组件都能盖掉 [hidden]，这里统一兜底（W3-61 陷阱 75） */
+[hidden] { display: none !important; }
 body {
   margin: 0;
-  background: var(--bg); color: var(--fg);
-  font: 14px/1.55 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif;
+  background: var(--bg); color: var(--text);
+  font: 14px/1.6 "Segoe UI", "Microsoft YaHei", sans-serif;
 }
-/* 内容页统一宽度 1080px（W3-79）：与 core / gateway / chatgpt 内容页一致。
-   之前本页直接铺在 body 上（左右撑满），而其它页都有居中限宽，
-   结果是「Agent 工具」面板比旁边几个宽一截。改这里时四处同改。 */
+/* 内容页统一内容宽度 1080px（W3-79）：与 core / gateway / chatgpt / glm 内容页一致，
+   否则切标签时面板宽度跳变。改这里时四处同改。 */
 .page { max-width: 1080px; margin: 0 auto; padding: 18px 20px 40px; }
 code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-size: 12.5px; }
-[hidden] { display: none !important; }
+a { color: var(--primary); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.mono { font-family: ui-monospace, Consolas, monospace; }
 
 .hd { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
 .hd h1 { font-size: 17px; margin: 0; font-weight: 600; }
@@ -33,54 +56,96 @@ code { background: var(--panel2); padding: 1px 5px; border-radius: 4px; font-siz
 .stat { color: var(--muted); font-size: 12.5px; }
 
 .btn {
-  background: var(--panel2); color: var(--fg); border: 1px solid var(--line);
-  border-radius: 6px; padding: 5px 12px; font-size: 13px; cursor: pointer;
+  background: var(--panel2); color: var(--text); border: 1px solid var(--border);
+  border-radius: 6px; padding: 6px 12px; font-size: 13px; cursor: pointer; font-family: inherit;
 }
-.btn:hover { border-color: var(--accent); }
-.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn:hover { border-color: var(--border-strong); }
+.btn.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+.btn.primary:hover { background: var(--primary-strong); }
+.btn.small { padding: 3px 9px; font-size: 12px; }
 .btn:disabled { opacity: .5; cursor: not-allowed; }
 
-.card { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; margin-bottom: 16px; }
-.card-hd { margin-bottom: 12px; }
-.card-hd h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 14px 16px; margin-bottom: 14px; }
+.card-hd { margin-bottom: 10px; }
+.card-hd h2 { font-size: 14px; margin: 0 0 4px; font-weight: 600; color: var(--text); }
 .hint { margin: 0; color: var(--muted); font-size: 12.5px; }
 
-.tools { display: grid; gap: 8px; }
-.tool {
-  display: flex; align-items: center; gap: 12px;
-  background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+/* ---------- 插件树：一级 = 插件（/tools/<plugin_id>），展开 = 该插件的工具 ---------- */
+.tree { display: flex; flex-direction: column; gap: 8px; }
+.node { border: 1px solid var(--border); border-radius: 8px; background: var(--panel2); overflow: hidden; }
+.node-hd {
+  display: flex; align-items: center; gap: 10px; padding: 10px 12px;
+  cursor: pointer; user-select: none;
 }
+.node-hd:hover { background: var(--panel3); }
+.node-caret {
+  flex: none; width: 14px; height: 14px; color: var(--muted);
+  transition: transform .16s; transform: rotate(0deg);
+}
+.node.open .node-caret { transform: rotate(90deg); }
+.node-name { font-weight: 600; font-size: 13.5px; }
+.node-path {
+  color: var(--muted); font-size: 12px;
+  font-family: ui-monospace, Consolas, monospace; white-space: nowrap;
+}
+.node-count {
+  flex: none; margin-left: auto; color: var(--muted); font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.node-body { border-top: 1px solid var(--border); padding: 8px; display: none; }
+.node.open .node-body { display: block; }
+
+/* 工具叶子卡片 */
+.tool {
+  display: flex; align-items: flex-start; gap: 12px;
+  background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px;
+  margin-bottom: 8px;
+}
+.tool:last-child { margin-bottom: 0; }
 .tool .t-main { flex: 1; min-width: 0; }
 .tool .t-id { font-weight: 600; font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
-.tool .t-desc { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
-.tool .t-meta { color: var(--muted); font-size: 11.5px; margin-top: 4px; font-family: ui-monospace, Consolas, monospace; }
-.empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+.tool .t-desc { color: var(--text-2); font-size: 12.5px; margin-top: 2px; }
+.tool .t-meta { color: var(--muted); font-size: 11.5px; margin-top: 5px; font-family: ui-monospace, Consolas, monospace; }
+.tool .t-acts { display: flex; align-items: center; gap: 8px; flex: none; }
+.tag {
+  display: inline-block; padding: 0 6px; border-radius: 999px; font-size: 11px;
+  border: 1px solid var(--border); color: var(--muted);
+}
+.tag.on { border-color: var(--ok); color: var(--ok); }
+.tag.req { border-color: var(--warn); color: var(--warn); }
+
+/* 工具详情（参数 Schema + 调用示例）：点「详情」原地展开 */
+.t-detail { display: none; margin-top: 10px; padding: 10px 12px; background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; }
+.tool.open .t-detail { display: block; }
+.t-detail pre { margin: 6px 0 0; padding: 8px 10px; overflow: auto; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; font-size: 12px; max-height: 240px; }
+.t-detail .dt-lbl { color: var(--muted); font-size: 12px; margin-top: 8px; }
+
+.empty { color: var(--muted); font-size: 13px; padding: 12px 2px; }
 
 /* 开关：原生 checkbox 着色太弱，这里做一个明确的开/关胶囊 */
 .sw { position: relative; width: 42px; height: 23px; flex: none; }
 .sw input { opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; position: absolute; z-index: 1; }
-.sw .knob {
-  position: absolute; inset: 0; border-radius: 999px; background: var(--line);
-  transition: background .18s;
-}
+.sw .knob { position: absolute; inset: 0; border-radius: 999px; background: var(--border-strong); transition: background .18s; }
 .sw .knob::after {
   content: ""; position: absolute; top: 3px; left: 3px; width: 17px; height: 17px;
   border-radius: 50%; background: #fff; transition: transform .18s;
 }
 .sw input:checked + .knob { background: var(--ok); }
 .sw input:checked + .knob::after { transform: translateX(19px); }
+.sw input:disabled + .knob { opacity: .45; }
 
 .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-bottom: 12px; }
-.kpi { background: var(--panel2); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+.kpi { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
 .kpi .k { color: var(--muted); font-size: 12px; }
 .kpi .v { font-size: 19px; font-weight: 600; margin-top: 2px; font-variant-numeric: tabular-nums; }
 
+/* 表格：窄屏横向滚动，不裁列 */
+.tbl-scroll { overflow-x: auto; }
 .table table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
-.table th, .table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+.table th, .table td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .table th { color: var(--muted); font-weight: 500; }
 .table td.num { text-align: right; font-variant-numeric: tabular-nums; }
 .table tr:last-child td { border-bottom: 0; }
-.bad { color: var(--err); }
+.bad { color: var(--danger); }
 .good { color: var(--ok); }
-.mono { font-family: ui-monospace, Consolas, monospace; }
 .ft { color: var(--muted); font-size: 11.5px; text-align: center; margin-top: 18px; }

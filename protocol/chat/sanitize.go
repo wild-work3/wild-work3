@@ -19,9 +19,11 @@ var sanitizeFeatures = []string{
 	"Main branch (",              // 注入指令句（截断前缀即可命中）
 	"You are a coding agent running in the Codex CLI", // Codex instructions 首段（截断前缀即可命中）
 	"github.com/anthropics/",                          // 反馈句里的 Anthropic 仓库链接
-	"11128",                                           // 上游反探测：裸数字错误码
+	// 注意：「11128」与「DeepSeek Harness Web GUI」2026-11-02 经探针实测已不再被拦，
+	// 故从预检表移除（详见 sanitizeRewrites 的停用说明，移植自 dev R151）。
 	"You are an AI agent powered by DeepSeek Harness", // DSH 身份句：上游按 system 开头逐字锚定（2026-10-21 实测）
-	"DeepSeek Harness Web GUI",                        // DSH Web GUI 段：上游按 system 开头整段 221 字符逐字串锚定（2026-10-21 实测）
+	"DeepSeek Harness",                                // DSH 品牌串超集：兜住 implementation checkout / Web GUI 等变体（2026-11-07 实测）
+	"Relative paths resolve from the workspace root",   // DSH @ 路径句（2026-10-28 实测仍拦）
 }
 
 // sanitizeHdrRe 剥离层：header 键名即触发（与值无关），整段删除。
@@ -68,30 +70,40 @@ var sanitizeRewrites = [][2]string{
 		"To give feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
 		"To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
 	},
+	// ⛔ 已停用（移植自 dev R151，2026-11-02 探针实测）：裸数字 11128 不再被上游拦截，
+	// 继续无条件改写会污染真实用户内容（订单号/端口/错误码里出现 11128 极常见）。
+	// 保留注释以防复发；若上游恢复该判据，恢复下面这个条目并重跑探针。
+	// {
+	// 	"11128",
+	// 	"11-128",
+	// },
 	{
-		// 上游反探测：只要请求体里出现裸数字 11128 就整单拦截（与该数字的上下文无关——
-		// "code=11128" / 裸 "11128" / "错误码 11128" / "Code=11128" 全部命中；
-		// 相邻的 11148 / 11101 / 11115 / 99999 均放行）。11128 正是本类拦截自身的错误码，
-		// 上游据此识别"在讨论/回显其内部错误码"的请求。
-		// 代价：用户对话中任何 11128 都会被改写——但这串数字出现在请求里本身就是拦截条件，
-		// 不改写必然失败。插入连字符保留可读性与指代（零宽空格无效，实测上游会归一化）。
-		"11128",
-		"11-128",
-	},
-	{
-		// DSH 身份句：上游只认 system 开头的逐字形态（换位置、换 role、缺 "You are an"
-		// 前缀均放行）；插入冠词 the 即绕过——保留 powered by 原措辞，仅加一个虚词，
-		// 语义扰动最小，且不依赖不可见字符或 Unicode 归一化（实测 200）。
+		// DSH 身份句（移植自 dev R151，2026-11-02 改动）：输出**品牌缩写 DSH**，
+		// 不得换成别的身份串（如 Claude Code）——DSH 的 system 提示词后文大量出现
+		// "DSH" 关键词，改成别的身份只会让模型自我认知错乱。
 		"You are an AI agent powered by DeepSeek Harness",
-		"You are an AI agent powered by the DeepSeek Harness",
+		"You are an AI agent powered by DSH",
+	},
+	// ⛔ 已停用（移植自 dev R151，2026-11-02 探针实测）：单独改写 Web GUI 段不再必要，
+	// 下面这条品牌串兜底已经覆盖它。
+	// {
+	// 	"DeepSeek Harness Web GUI",
+	// 	"DSH Web GUI",
+	// },
+	{
+		// 品牌串全量缩写（移植自 dev 2026-11-07 实测）：上游判据是「DeepSeek Harness
+		// 品牌串 + 新模板句」组合，**请求里保留任一原样品牌串即可能 400**。
+		// 实证：线上被拦的真实 DSH Web 请求体里 "DeepSeek Harness implementation checkout"
+		// 原样上送即 400，逐项重放证实仅该段品牌串是触发项，缩写后 200。
+		// 必须排在身份句规则**之后**：身份句先落成 "powered by DSH"，本条不会二次命中。
+		"DeepSeek Harness",
+		"DSH",
 	},
 	{
-		// DSH Web GUI 品牌短语：「整段 221 字符逐字串」的前半段（后半句为 "they mean this GUI."）。
-		// 实测判据是**连续逐字前缀**而非关键词或跨句组合：前半句单独出现放行、后半句单独
-		// 出现放行、整段截到 220 字符也放行，只有完整 221 字符逐字串才回 400 code=11-128。
-		// 缩写为 DSH 即破坏逐字串，语义不变（实测 200）。
-		"DeepSeek Harness Web GUI",
-		"DSH Web GUI",
+		// DSH @ 路径句（2026-10-28 实测、2026-11-02 复现仍拦）：上游按逐字串匹配，
+		// 换成语义等价的被动句即绕过（措辞取自 dev 的实测通过版本）。
+		"Relative paths resolve from the workspace root",
+		"Relative paths are resolved from the workspace root",
 	},
 }
 

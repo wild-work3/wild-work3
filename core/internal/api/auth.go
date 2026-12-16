@@ -9,14 +9,13 @@ import (
 
 	"wild-work3/main/core/internal/config"
 	"wild-work3/main/core/internal/pool"
+	"wild-work3/main/core/internal/runtime"
 	"wild-work3/main/protocol/authflow"
 	"wild-work3/main/protocol/jsonl"
 )
 
-// SyncAccountMaxConcurrent 是 SyncAccounts 阶段同时 spawn 插件 accounts.list 进程的上限。
-// 裸 wg 并发会瞬间拉起 20+ 个渠道进程（每个渠道一个 accounts.list），Windows 下进程创建
-// 昂贵且互相抢占；4 个并发既缩短启动时间，又不会把 CPU/磁盘打满（W3-63 启动提速）。
-const SyncAccountMaxConcurrent = 4
+// 账号同步的并发上限统一由 runtime.BackgroundConcurrency 提供（W3-94 收敛）：
+// 此前这里有个 SyncAccountMaxConcurrent=4，与 Discover/prewarm 的 4 各写一份。
 
 // 认证（登录）转发：core 只做三件事——挑渠道、把 authflow 调用转给插件、把成功后的账号事实落库。
 //
@@ -445,25 +444,26 @@ func (s *Server) SyncAccounts(ctx context.Context) int {
 			tasks = append(tasks, task{pluginID: p.Met.ID})
 		}
 	}
-	var wg sync.WaitGroup
-	// 有界并发：最多 SyncAccountMaxConcurrent（4）个 accounts.list 进程同时在跑。
-	// 裸 wg 会瞬间拉起 20+ 个渠道进程（Windows 进程创建昂贵且互相抢占，W3-63 启动提速）。
-	sem := make(chan struct{}, SyncAccountMaxConcurrent)
+	// 统一走 RunBatch（W3-94）：全局 4 并发 + 同渠道实例串行。
+	// 此前是自建 `make(chan struct{}, SyncAccountMaxConcurrent)`，参数散落各处。
+	items := make([]runtime.BatchItem, len(tasks))
 	for i := range tasks {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			sem <- struct{}{} // 获取并发配额
-			defer func() { <-sem }()
-			t := &tasks[i]
-			if t.ch == nil {
-				t.res, t.err = s.RT.Call(ctx, t.pluginID, "accounts.list", map[string]any{"config": map[string]any{}})
-			} else {
-				t.res, t.err = s.RT.CallGroup(ctx, t.ch.ID, t.ch.PluginID, "accounts.list", map[string]any{"config": t.ch.Config})
-			}
-		}(i)
+		t := &tasks[i]
+		cfg := map[string]any{}
+		grp := ""
+		if t.ch != nil {
+			cfg = s.chCfg(t.ch) // 代理注入（W3-73）：必须过 EffectiveConfig，不能用裸 t.ch.Config
+			grp = t.ch.ID       // 同渠道实例串行：不同实例是不同上游，可并发
+		}
+		items[i] = runtime.BatchItem{
+			PluginID: t.pluginID, Group: grp, Method: "accounts.list",
+			Params: map[string]any{"config": cfg},
+		}
 	}
-	wg.Wait()
+	msgs, errs := s.RT.RunBatch(ctx, items, runtime.BatchOpts{})
+	for i := range tasks {
+		tasks[i].res, tasks[i].err = msgs[i], errs[i]
+	}
 
 	n := 0
 	for i := range tasks {

@@ -22,7 +22,7 @@ func (a *App) parseTraceArgs(args []string) ([]string, error) {
 		case "--trace":
 			if i+1 < len(args) {
 				if lvl, ok := ParseTraceLevel(args[i+1]); ok {
-					SetTraceLevel(lvl)
+					setTraceLevelFromCLI(lvl)
 					i++
 					continue
 				}
@@ -31,11 +31,11 @@ func (a *App) parseTraceArgs(args []string) ([]string, error) {
 					return nil, fmt.Errorf("无效的 --trace 级别 %q（应为 off/on/verbose）", args[i+1])
 				}
 			}
-			SetTraceLevel(TraceVerbose)
+			setTraceLevelFromCLI(TraceVerbose)
 		case "--debug":
 			// 兼容位：只提升到 on，不降低已经是 verbose 的级别。
 			if TraceLevelOf() < TraceOn {
-				SetTraceLevel(TraceOn)
+				setTraceLevelFromCLI(TraceOn)
 			}
 		default:
 			out = append(out, args[i])

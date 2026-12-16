@@ -83,7 +83,18 @@ func ParseTraceLevel(s string) (TraceLevel, bool) {
 // traceLvl 进程级开关。初值读环境变量，并兼容历史变量（见文件头「旧写法仍然接受」）。
 var traceLvl = envTraceLevel()
 
+// traceFromCLI 标记本进程是否在命令行显式给了 --trace/--debug。
+//
+// 有它才能让 gateway 分辩「--trace on 是用户刚敲的」与「WW3_TRACE 是环境里残留的」：
+// 前者优先级最高（不该被 config.json 盖），后者应被配置盖（用户点面板的意图）。
+var traceFromCLI bool
+
+// TraceFromCLI 报告本进程的级别是否来自命令行开关。
+func TraceFromCLI() bool { return traceFromCLI }
+
 func envTraceLevel() TraceLevel {
+	// 环境变量只作 fallback：入口（gateway）会用 SetTraceLevel 把它导出给子进程，
+	// 子进程启动时拿到的就是这个值（一次开启全链生效）。
 	if v := os.Getenv("WW3_TRACE"); v != "" {
 		// 历史形态 WW3_TRACE=1 等价于 verbose（W3-59 原本就是「落完整报文」）。
 		if v == "1" || strings.EqualFold(v, "true") {
@@ -112,12 +123,19 @@ func DebugEnabled() bool { return traceLvl >= TraceOn }
 // SetTraceLevel 设置级别并把同一个值导出给子进程（契约要求「一次开启全链生效」）。
 func SetTraceLevel(l TraceLevel) {
 	traceLvl = l
+	traceFromCLI = false
 	_ = os.Setenv("WW3_TRACE", l.String())
 	// 历史变量必须同步清掉，否则子进程的 envTraceLevel 会把它当成有效值，
 	// 出现「父进程 off 但子进程 on」这类无法解释的现象。
 	if l == TraceOff {
 		_ = os.Unsetenv("WW3_DEBUG")
 	}
+}
+
+// setTraceLevelFromCLI 命令开关专用：语义同 SetTraceLevel，额外打上「来自 CLI」标记。
+func setTraceLevelFromCLI(l TraceLevel) {
+	SetTraceLevel(l)
+	traceFromCLI = true
 }
 
 // SetTrace 兼容旧调用（W3-59 的布尔语义）：true = verbose。

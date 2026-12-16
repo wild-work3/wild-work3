@@ -1,0 +1,10 @@
+@import url("style.css");
+/* settings slot 与主工具页共享主题令牌和 1080px 内容宽度。 */
+.card h2 { font-size: 14px; margin: 0 0 6px; }
+.guard-toggle { display: inline-flex; align-items: center; gap: 8px; margin-top: 12px; cursor: pointer; }
+.guard-toggle input { accent-color: var(--primary); width: 17px; height: 17px; }
+#status { color: var(--muted); font-size: 12px; }
+#summary { margin: 12px 0 8px; }
+#rules { width: 100%; min-height: 260px; resize: vertical; padding: 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--panel2); color: var(--text); font: 12px/1.5 Consolas, monospace; }
+#rules:focus { outline: 1px solid var(--primary); }
+.actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }

@@ -270,7 +270,7 @@ function providerColor(id) {
   return (_chColorCache[ck] = hex);
 }
 // 渠道展示名 / 自定义模型实例集 / 插件 config_schema，都在 loadChannelButtons() 里刷新。
-let state = { selectedChannel: 'all', days: 7, offset: 0, channelNames: {}, providerIds: [], pluginSchema: {} };
+let state = { selectedChannel: 'all', days: 7, offset: 0, channelNames: {}, providerIds: [], pluginSchema: {}, pluginNames: {} };
 
 // isProvider：该渠道实例属于某个「实例由用户自建」的插件（实例 ID 就是模型命名空间前缀）。
 function isProvider(id) { return state.providerIds.includes(id); }
@@ -500,7 +500,7 @@ async function loadPluginAuths() {
   box.classList.remove('hidden');
   box.innerHTML = '<h3>插件凭据</h3>' + rows.map((r) => {
     const id = r.plugin_id || '';
-    const name = credentialPlugins.find((p) => p.plugin_id === id)?.name || id;
+    const name = (state.pluginNames && state.pluginNames[id]) || id;
     return `<div class="plugin-auth-row"><b>${esc(name)}</b><span>${esc(r.nickname || r.name || r.uid || r.id || '已授权')}</span><span>${esc(r.status || r.state || '')}</span></div>`;
   }).join('');
 }
@@ -606,24 +606,33 @@ function createDetailOverlay() {
   return d;
 }
 
-// 渠道入口按钮：普通渠道一个按钮；声明 multi_channels 的插件（自定义模型）一个「实例列表」入口。
-// 渠道实例由插件自动声明/用户自建，core 不保留独立的渠道管理页（W3-43/W3-44）。
+// 渠道入口按钮：**一个渠道实例一个按钮**（旧版布局）。
+//
+// W3-88：不再为「插件 + 每种登录方式」各开一个按钮——那样 N 个渠道 × M 种方式就是 N×M 个按钮，
+// 面板无法阅读。凭据的多种获取方式（device_poll / loopback / cdp / form / 粘贴）由
+// 点开后的登录向导内部切换（renderLoginMethods 已支持多方式选择，W3-19 六范式）。
+// 例外两类：
+//   - multi_channels 插件（自定义模型）：一个「实例列表」入口（W3-44）；
+//   - 完全没有渠道实例的插件（纯工具插件）且声明了 auth.begin：一个凭据入口（W3-87），
+//     这类插件没有渠道按钮可依附，不给他们入口就永远加不了凭据。
 let channelButtons = [];      // 出「＋ 名称」按钮的渠道实例
 let providerPlugins = [];     // 实例由用户自建的插件
-let credentialPlugins = [];   // 无渠道但可发起凭据授权的插件
+let channellessPlugins = [];  // 无渠道实例但可登录的插件
 async function loadChannelButtons() {
   const [chans, plugs] = await Promise.all([api('/core/channels'), api('/core/plugins')]);
   providerPlugins = (plugs || []).filter((p) => p.installed && p.multi_channels);
-  // 凭据入口由插件认证能力决定，不以是否拥有模型渠道为资格门槛。
-  credentialPlugins = (plugs || []).filter((p) => p.installed &&
-    (p.capabilities || []).includes('auth.begin'));
   const multi = new Set(providerPlugins.map((p) => p.plugin_id));
+  const withChannel = new Set(chans.map((c) => c.plugin_id));
+  channellessPlugins = (plugs || []).filter((p) => p.installed && !withChannel.has(p.plugin_id) &&
+    (p.capabilities || []).includes('auth.begin'));
   // providerIds 含所有实例（含停用），按 ID 定序，保证配色/排序不随启用状态跳变
   state.providerIds = chans.filter((c) => multi.has(c.plugin_id)).map((c) => c.channel_id).sort();
   state.channelNames = Object.fromEntries(chans.map((c) => [c.channel_id, c.display_name || c.channel_id]));
+  state.pluginNames = Object.fromEntries((plugs || []).map((p) => [p.plugin_id, p.name || p.plugin_id]));
   state.pluginSchema = Object.fromEntries((plugs || []).map((p) => [p.plugin_id, p.config_schema || null]));
-  // 渠道入口只用于渠道实例配置；插件凭据入口独立列出（包括无渠道插件）。
-  // 旧 free 声明只用于隐藏纯匿名实例的渠道按钮，不能剥夺插件凭据入口。
+  // 一个渠道实例一个按钮（旧版布局）：匿名实例（anonymous）装上即可用，**不出**「添加账号」按钮；
+  // 多个渠道 = 多个按钮（如 chatgpt / workbuddy / workbuddyai 各一个），点开后在同一个
+  // 登录向导里选登录方式（六范式，W3-19）。
   channelButtons = chans.filter((c) => !multi.has(c.plugin_id) && c.enabled && !c.anonymous);
   const btns = channelButtons.slice().sort((a, b) => chOrder(a.channel_id, b.channel_id)).map((c) => {
     const color = chColor(c.channel_id);
@@ -632,10 +641,15 @@ async function loadChannelButtons() {
   // 旧版把「自定义模型」钉在最末：一个插件一个入口，点开是 Provider 列表
   btns.push(...providerPlugins.map((p) =>
     `<button class="btn primary alt" style="background:${CH_COLORS.custom};border-color:${CH_COLORS.custom}" data-provider-panel="${esc(p.plugin_id)}" title="${esc(p.description || p.plugin_id)}">＋ ${esc(p.name || p.plugin_id)}</button>`));
-  btns.push(...credentialPlugins.map((p) =>
+  btns.push(...channellessPlugins.map((p) =>
     `<button class="btn primary alt" style="background:${CH_COLORS.custom};border-color:${CH_COLORS.custom}" data-add-plugin="${esc(p.plugin_id)}" title="${esc(p.description || p.plugin_id)}">＋ ${esc(p.name || p.plugin_id)} 凭据</button>`));
   $$('#accountAddButtons').innerHTML = btns.join('') || '<span class="ov-note">尚未安装可添加凭据的插件，请前往「插件管理」</span>';
 }
+
+// canLogin：该渠道所属插件是否声明了登录能力（决定点按钮走登录向导还是配置表单）。
+// 插件级能力，实例全部继承（同一插件下每个实例都可独立登录自己的账号）。
+function canLogin(ch) { return !!ch && (ch.capabilities || []).includes('auth.begin'); }
+
 $$('#accountAddButtons').addEventListener('click', async (e) => {
   const plugin = e.target.closest('[data-add-plugin]');
   if (plugin) { safe(openLoginWizard({ pluginID: plugin.dataset.addPlugin })); return; }
@@ -645,9 +659,9 @@ $$('#accountAddButtons').addEventListener('click', async (e) => {
   if (!btn) return;
   const id = btn.dataset.addChannel;
   const ch = channelButtons.find((c) => c.channel_id === id);
-  // 声明了 auth.begin → 通用登录向导；否则若插件给了 config.schema → 配置表单（密钥/基址）。
-  // 无认证能力时仍可进入渠道配置表单；纯工具插件走独立凭据入口。
-  if ((ch?.capabilities || []).includes('auth.begin')) safe(openLoginWizard(id));
+  // 声明了 auth.begin → 通用登录向导（**向导内列出该渠道的全部登录方式**，用户选一个）；
+  // 否则若插件给了 config.schema → 配置表单（密钥/基址）。
+  if (canLogin(ch)) safe(openLoginWizard(id));
   else if (state.pluginSchema?.[ch?.plugin_id]) safe(openChannelWizard(id));
   else toast('该渠道无需添加账号，可直接使用', 'ok');
 });
@@ -1566,60 +1580,14 @@ $$('#btnSettings').addEventListener('click', async () => {
   $$('#mapSummary').textContent = Object.keys((c.compat && c.compat.model_map) || {}).length ? `已配置 ${Object.keys(c.compat.model_map).length} 条映射` : '未配置映射（客户端可直接用 渠道ID/模型名）';
   // ③ 签到与开关
   checkinTimes = (c.checkin_times || []).slice(); renderCheckins();
-  $$('#setLoopGuard').checked = !!c.loop_guard;
   // ④ 备用通道 / ⑤ 降级链 / ⑥ 思考强度 / ⑦ 规则覆盖
   $$('#setProxy').value = c.proxy || '';
   $$('#setProxyEnabled').checked = !!c.proxy_enabled;
   $$('#setFallback').value = fmtFallback(c.model_fallback || {});
   $$('#setEfforts').value = fmtKV(c.reasoning_efforts || {});
-  await loadRulesEditor();
   $$('#settingsOverlay').classList.remove('hidden');
 });
 
-// ---------- 规则段编辑（W3-35） ----------
-// 只展示「用户覆盖段」（config.json 里 rules 段本身），不展开默认集：
-// 默认规则会随版本演进，把生效结果回写会让旧副本永久钉住当前默认。
-let rulesUserText = '';
-// canon 稳定序列化：递归按键名排序。
-// 必须排序——defaults 来自内嵌 JSON 文件（键序即书写顺序），effective 是 Go 对 map 序列化的结果
-// （字母序），直接 JSON.stringify 对比会把**每一条**都当成「被用户改过」。
-function canon(v) {
-  if (Array.isArray(v)) return v.map(canon);
-  if (v && typeof v === 'object') {
-    const o = {};
-    for (const k of Object.keys(v).sort()) o[k] = canon(v[k]);
-    return o;
-  }
-  return v;
-}
-// canonRule 补全零值再比对：Go 侧序列化带 omitempty，空串字段（典型是 replacement:""）
-// 在 effective 里直接缺席，而 defaults 的 JSON 里写的是显式空串——两者语义相同，不能算「被改过」。
-function canonRule(r) {
-  return JSON.stringify(canon({
-    kind: r.kind || '', jsonpath: r.jsonpath || '', regex: r.regex || '',
-    replacement: r.replacement || '', anchor: r.anchor || '', order: r.order || 0,
-    scope: { channels: (r.scope || {}).channels || [], roles: (r.scope || {}).roles || [] },
-  }));
-}
-async function loadRulesEditor() {
-  try {
-    const r = await api('/core/config/rules');
-    const eff = (r.effective && r.effective.rules) || {};
-    const defs = (r.defaults && r.defaults.rules) || {};
-    // effective 与 defaults 逐条对比，差异项视为用户覆盖（仅用于回显提示，不当作权威）
-    const over = {};
-    for (const [id, rule] of Object.entries(eff)) {
-      if (!defs[id] || canonRule(defs[id]) !== canonRule(rule)) over[id] = rule;
-    }
-    for (const id of Object.keys(defs)) if (!eff[id]) over[id] = {}; // 被删的默认规则
-    rulesUserText = Object.keys(over).length ? JSON.stringify({ rules: over }, null, 2) : '';
-    $$('#setRules').value = rulesUserText;
-    $$('#rulesSummary').textContent = `生效 ${Object.keys(eff).length} 条 / 默认 ${Object.keys(defs).length} 条 / 覆盖 ${Object.keys(over).length} 项`;
-  } catch (err) {
-    $$('#rulesSummary').textContent = '规则段读取失败：' + err.message;
-  }
-}
-$$('#btnRulesReload').addEventListener('click', loadRulesEditor);
 $$('#setHost').addEventListener('change', () => {
   $$('#setHostCustomRow').hidden = $$('#setHost').value !== '__custom__';
   updateListenRisk(false);
@@ -1659,7 +1627,6 @@ const coreFields = {
   setDefaultChannel: ['default_channel', el => el.value],
   setMaxTok: ['compat', el => ({ max_tokens_cap: Number(el.value || 0) })],
   setModelMap: ['compat', el => ({ model_map: parseKV(el.value) })],
-  setLoopGuard: ['loop_guard', el => el.checked],
   setProxy: ['proxy', el => el.value.trim()],
   setProxyEnabled: ['proxy_enabled', el => el.checked],
   setFallback: ['model_fallback', el => parseFallback(el.value)],
@@ -1676,19 +1643,6 @@ for (const [id, [key, extract]] of Object.entries(coreFields)) {
     saveCoreSetting(key, value);
   });
 }
-$$('#setRules').addEventListener('blur', async () => {
-  const text = $$('#setRules').value.trim();
-  if (text === rulesUserText.trim()) return;
-  let parsed;
-  try { parsed = text ? JSON.parse(text) : null; }
-  catch (err) { toast('规则段不是合法 JSON：' + err.message, 'err'); return; }
-  try {
-    await api('/core/config/rules', { method: 'PUT', body: JSON.stringify(parsed) });
-    rulesUserText = text;
-    await api('/gw/rules/reload', { method: 'POST' });
-    toast('规则已保存', 'ok');
-  } catch (err) { toast('规则保存失败：' + err.message, 'err'); }
-});
 $$('#setSave').addEventListener('click', async () => {
   const embedded = window.self !== window.top;
   let gwBody;

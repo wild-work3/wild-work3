@@ -59,7 +59,7 @@ const (
 	// DiscoverMaxConcurrent 是 Discover 阶段同时 spawn 插件进程取 manifest 的上限。
 	// 串行 20 个进程冷启动实测 ~1s；并发 4 个降到 ~200ms，且避免 20 个进程一起
 	// spawn 互相抢占（Windows 进程创建昂贵，W3-63 启动提速）。
-	DiscoverMaxConcurrent = 4
+	DiscoverMaxConcurrent = BackgroundConcurrency
 )
 
 // Plugin 一个已安装插件（启动命令行 + 内存里的运行时元数据）。
@@ -74,8 +74,12 @@ type Plugin struct {
 // Manager 插件进程管理器。
 type Manager struct {
 	mu      sync.Mutex
-	plugins map[string]*Plugin        // plugin_id -> plugin
-	sem     map[string]chan struct{}  // plugin_id -> 并发信号量（懒建）
+	plugins map[string]*Plugin       // plugin_id -> plugin
+	sem     map[string]chan struct{} // plugin_id -> 并发信号量（懒建）
+	// bgGate 是**全局**的后台批处理并发闸门（W3-94）。所有 RunBatch 共享它——
+	// 账号同步 / 统计暖机 / 模型预取同时开跑时，总进程数仍不超过 BackgroundConcurrency，
+	// 否则三者各 4 并发叠加成 12，启动尖峰没有被真正削掉。
+	bgGate  chan struct{}
 	lastUse map[string]time.Time      // 分组键（渠道实例 ID）-> 上次调用时间（批量间隔用）
 	cache   map[string]cachedMsg      // "plugin|method" -> 缓存结果（config.schema 等静态元数据）
 	refresh map[string]*refreshFlight // core 内同一凭据的在途刷新
@@ -99,6 +103,7 @@ func New(pluginsDir, dataDir string) *Manager {
 	return &Manager{
 		plugins: map[string]*Plugin{},
 		sem:     map[string]chan struct{}{},
+		bgGate:  make(chan struct{}, BackgroundConcurrency),
 		lastUse: map[string]time.Time{},
 		cache:   map[string]cachedMsg{},
 		refresh: map[string]*refreshFlight{},
@@ -542,6 +547,14 @@ func (m *Manager) CallGroup(ctx context.Context, group, pluginID, method string,
 // call 是调用实现。group 是「同一上游」标识（渠道实例 ID），留空时退化为 pluginID。
 // 两个维度不同：**并发配额按 pluginID**（受限的是进程数，同一插件的不同区域实例共用同一个 exe），
 // **间隔计时按 group**（受限的对象是单个上游）。
+// isConversationMethod 报告该方法是否属于**会话面**（对话），因而豁免进程池与批量间隔。
+//
+// 会话面目前只有 `chat.generate`（IPC_CHAT.md 定案的唯一流式方法）。
+// 新增会话面方法时必须同步加到这里——否则新方法会意外受后台队列节流。
+func isConversationMethod(method string) bool {
+	return method == "chat.generate"
+}
+
 func (m *Manager) call(ctx context.Context, group, pluginID, method string, params any, cb *rpc.Callback) (jsonl.Msg, error) {
 	m.mu.Lock()
 	p, ok := m.plugins[pluginID]
@@ -562,15 +575,25 @@ func (m *Manager) call(ctx context.Context, group, pluginID, method string, para
 		ctx, cancel = context.WithTimeout(ctx, t)
 		defer cancel()
 	}
-	if err := m.acquire(ctx, pluginID, p.Met.Execution.MaxWorkers); err != nil {
-		return jsonl.Msg{}, err
-	}
-	defer m.release(pluginID)
+	// 进程池只管**后台批量建缓存**的控制面调用（W3-94 用户定案）。
+	//
+	// 括号里的话是这条判据的全部理由：一请求一进程（W3-20）已让每次对话多一次 spawn，
+	// 若再让它排在后台预取/统计暖机后面等配额，首字延迟会被无关任务拖慢。
+	// 因此 `chat.generate` **永远不走进程池**、也不受批量间隔约束——发起即 spawn。
+	//
+	// 代价：会话面并发不受 max_workers 限制，极端情况下（用户狂点）可能瞬间起很多进程。
+	// 这是用户明确接受的取舍——对话的实时性优先于后台任务的资源平滑。
+	if !isConversationMethod(method) {
+		if err := m.acquire(ctx, pluginID, p.Met.Execution.MaxWorkers); err != nil {
+			return jsonl.Msg{}, err
+		}
+		defer m.release(pluginID)
 
-	// 批量场景的间隔由 CallByPlugin/CallSerial 负责；这里只在「上一次调用刚结束」时补足间隔，
-	// 避免上层密集循环（如面板一次渲染几十个渠道）瞬间拉起一串进程。
-	m.gapBefore(ctx, group)
-	defer m.markUsed(group)
+		// 批量场景的间隔由 CallByPlugin/CallSerial 负责；这里只在「上一次调用刚结束」时补足间隔，
+		// 避免上层密集循环（如面板一次渲染几十个渠道）瞬间拉起一串进程。
+		m.gapBefore(ctx, group)
+		defer m.markUsed(group)
+	}
 
 	return plugin.RunOnce(ctx, plugin.Spec{
 		Exe: p.Exe,
@@ -927,3 +950,143 @@ type NopCloser struct{ io.Writer }
 
 // Close 实现 io.Closer。
 func (NopCloser) Close() error { return nil }
+
+// ---- 统一的后台批处理（W3-94）----
+//
+// 背景：core 里有四处「批量拉起插件进程建缓存」的需求——启动发现（manifest）、
+// config.schema 预热、账号同步（accounts.list）、以及统计/模型明细的暖机。
+// 它们此前各写一套 `make(chan struct{}, N)` 或裸 wg，参数散落、行为不一致
+// （有的限 4、有的不限、有的带 BatchGap）。
+//
+// 统一后的语义（与用户定案对齐：「进程池只适用于启动时并发调用多个插件获取数据并建立缓存」）：
+//   - **只服务后台批量控制面调用**；对话（chat.generate）永不走这里，见 isConversationMethod。
+//   - 并发上限是**全局**的（BackgroundConcurrency），不是每插件一份——
+//     目的是削掉启动瞬间的 CPU/内存尖峰，而不是公平调度。
+//   - 同一上游（Group）内仍然串行 + BatchGap：避免把某个上游打成雪崩（W3-24 的真约束）。
+//   - 单条失败不影响其余；结果按输入顺序回填。
+
+// batchHook 是测试探针（生产恒为 nil）：在「持有全局闸门」期间被调用，
+// 用于观测两批并发任务是否真的共享同一把闸门。nil 时零开销。
+var batchHook func()
+
+// BackgroundConcurrency 是后台批量任务同时运行的插件进程上限。
+//
+// 取 4：实测 20 个插件同时 spawn 会让冷启动从 ~1s 涨到 ~6s（W3-63），
+// 而 4 并发既能把发现阶段压到 ~600ms，又不会把 CPU/磁盘打满。
+const BackgroundConcurrency = 4
+
+// BatchOpts 是一次后台批处理的选项。
+type BatchOpts struct {
+	// Concurrency 并发上限，<=0 用 BackgroundConcurrency。
+	Concurrency int
+	// Gap 同组（Group）相邻两条之间的间隔，<=0 用 BatchGap；<0 表示不留间隔。
+	Gap time.Duration
+}
+
+// BatchItem 是批处理的一条任务：跑一次控制面调用。
+type BatchItem struct {
+	PluginID string
+	// Group 是并发分组键（应填渠道实例 ID，见 Job.Group 的说明）；空则按 PluginID 归组。
+	Group  string
+	Method string
+	Params any
+}
+
+// RunBatch 并发执行一批后台控制面调用，返回与输入同序的结果。
+//
+// 这是 core 内**唯一**的批量进程拉起入口——新增「启动时批量取数」的需求请用它，
+// 不要再自建 `make(chan struct{}, N)`。
+func (m *Manager) RunBatch(ctx context.Context, items []BatchItem, opts BatchOpts) ([]jsonl.Msg, []error) {
+	out := make([]jsonl.Msg, len(items))
+	errs := make([]error, len(items))
+	if len(items) == 0 {
+		return out, errs
+	}
+	conc := opts.Concurrency
+	if conc <= 0 {
+		conc = BackgroundConcurrency
+	}
+	gap := opts.Gap
+	if gap == 0 {
+		gap = BatchGap
+	}
+	if gap < 0 {
+		gap = 0
+	}
+
+	// 全局并发闸门：**Manager 级共享**（见 bgGate 注释）。
+	// 若调用方显式要更小的并发，用一把临时的窄门把共享门包一层即可——
+	// 但容量绝不能超过共享门，否则多路批量任务叠加会突破全局上限。
+	gate := m.bgGate
+	narrow := conc < cap(m.bgGate)
+	var local chan struct{}
+	if narrow {
+		local = make(chan struct{}, conc)
+	}
+
+	// 同组串行：每个组一个顺序执行者，组间共享 gate 并发。
+	groups := make(map[string][]int, len(items))
+	order := make([]string, 0, len(items))
+	for i, it := range items {
+		key := it.Group
+		if key == "" {
+			key = it.PluginID
+		}
+		if _, ok := groups[key]; !ok {
+			order = append(order, key)
+		}
+		groups[key] = append(groups[key], i)
+	}
+
+	var wg sync.WaitGroup
+	for _, key := range order {
+		idxs := groups[key]
+		wg.Add(1)
+		go func(idxs []int) {
+			defer wg.Done()
+			for k, i := range idxs {
+				if ctx.Err() != nil {
+					errs[i] = ctx.Err()
+					continue
+				}
+				if k > 0 && gap > 0 {
+					select {
+					case <-time.After(gap):
+					case <-ctx.Done():
+						errs[i] = ctx.Err()
+						continue
+					}
+				}
+				if local != nil {
+					select {
+					case local <- struct{}{}:
+					case <-ctx.Done():
+						errs[i] = ctx.Err()
+						continue
+					}
+				}
+				select {
+				case gate <- struct{}{}:
+				case <-ctx.Done():
+					if local != nil {
+						<-local
+					}
+					errs[i] = ctx.Err()
+					continue
+				}
+				// 测试探针：仅在测试里非 nil，用于观测「持有闸门期间」的真实并发数。
+				// nil 时是零开销分支，不影响生产路径。
+				if batchHook != nil {
+					batchHook()
+				}
+				out[i], errs[i] = m.controlCall(ctx, items[i].Group, items[i].PluginID, items[i].Method, items[i].Params)
+				<-gate
+				if local != nil {
+					<-local
+				}
+			}
+		}(idxs)
+	}
+	wg.Wait()
+	return out, errs
+}

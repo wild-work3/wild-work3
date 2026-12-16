@@ -31,22 +31,22 @@
       "replacement": "To provide feedback, users should report the issue at https://github.com/anthropics/claude-code/issues",
       "order": 130
     },
-    "sanitize.code-11-128": {
-      "kind": "regex",
-      "regex": "11128",
-      "replacement": "11-128",
-      "order": 140
-    },
     "sanitize.dsh-identity": {
       "kind": "regex",
       "regex": "You are an AI agent powered by DeepSeek Harness",
-      "replacement": "You are an AI agent powered by the DeepSeek Harness",
+      "replacement": "You are an AI agent powered by DSH",
+      "order": 140
+    },
+    "sanitize.dsh-brand": {
+      "kind": "regex",
+      "regex": "DeepSeek Harness",
+      "replacement": "DSH",
       "order": 150
     },
-    "sanitize.dsh-gui": {
+    "sanitize.dsh-paths": {
       "kind": "regex",
-      "regex": "DeepSeek Harness Web GUI",
-      "replacement": "DSH Web GUI",
+      "regex": "Relative paths resolve from the workspace root",
+      "replacement": "Relative paths are resolved from the workspace root",
       "order": 160
     },
     "sanitize.billing-header-value": {

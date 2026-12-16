@@ -7,12 +7,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"wild-work3/main/core/internal/config"
 	"wild-work3/main/core/internal/pool"
+	"wild-work3/main/core/internal/runtime"
 	"wild-work3/main/protocol/errkind"
 	"wild-work3/main/protocol/meta"
 	"wild-work3/main/protocol/stat"
@@ -787,33 +787,34 @@ func (s *Server) buildChannelStats(days int) map[string]any {
 		}
 		slots = append(slots, slot{ch: ch})
 	}
-	var wg sync.WaitGroup
+	// 走统一的 RunBatch（W3-94）：此前是裸 wg 并发（20 个渠道同时 spawn），
+	// 既突破全局上限，又与账号同步/模型预取叠加成启动尖峰。
+	items := make([]runtime.BatchItem, len(slots))
 	for i := range slots {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			sl := &slots[i]
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			// Group 传渠道实例 ID：同一插件的不同区域实例（q-cn/q-com）不受彼此间隔限制
-			res, err := s.RT.CallGroup(ctx, sl.ch.ID, sl.ch.PluginID, "stats.get",
-				map[string]any{"days": days, "config": sl.ch.Config})
-			if err != nil || res.Error != nil {
-				return // 插件没实现 stats.get 是合法的，静默跳过
-			}
-			var sum stat.Summary
-			if json.Unmarshal(res.Result, &sum) != nil {
-				return
-			}
-			name := sl.ch.DisplayName
-			if name == "" {
-				name = sl.ch.ID
-			}
-			sl.row = row{Channel: sl.ch.ID, Name: name, Summary: sum}
-			sl.ok = true
-		}(i)
+		// Group 传渠道实例 ID：同一插件的不同区域实例（q-cn/q-com）不受彼此间隔限制
+		items[i] = runtime.BatchItem{
+			PluginID: slots[i].ch.PluginID, Group: slots[i].ch.ID, Method: "stats.get",
+			Params: map[string]any{"days": days, "config": s.chCfg(slots[i].ch)},
+		}
 	}
-	wg.Wait()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	msgs, errs := s.RT.RunBatch(ctx, items, runtime.BatchOpts{})
+	cancel()
+	for i := range slots {
+		if errs[i] != nil || msgs[i].Error != nil {
+			continue // 插件没实现 stats.get 是合法的，静默跳过
+		}
+		var sum stat.Summary
+		if json.Unmarshal(msgs[i].Result, &sum) != nil {
+			continue
+		}
+		name := slots[i].ch.DisplayName
+		if name == "" {
+			name = slots[i].ch.ID
+		}
+		slots[i].row = row{Channel: slots[i].ch.ID, Name: name, Summary: sum}
+		slots[i].ok = true
+	}
 
 	out := make([]row, 0, len(slots))
 	total := stat.Summary{Days: []stat.Day{}}

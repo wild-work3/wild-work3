@@ -145,3 +145,31 @@ func TestParseTraceLevelRejectsGarbage(t *testing.T) {
 		}
 	}
 }
+
+// CLI 开关标记：只有 --trace / --debug 走 setTraceLevelFromCLI（TraceFromCLI=true），
+// 配置补位走 SetTraceLevel（false）。gateway 靠这个分辩「--trace on 是用户刚敲的」
+// 与「WW3_TRACE 是环境里残留的」——前者优先级最高，后者应被 config 的 off 盖掉。
+func TestTraceFromCLIFlag(t *testing.T) {
+	defer SetTraceLevel(TraceOff)
+	a := NewApp("x", "test", "call")
+	_ = a.Cmd("call", "一次性调用").Str("data", "", "")
+	if _, err := a.Parse([]string{"call", "--trace", "on"}); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if !TraceFromCLI() {
+		t.Fatal("--trace on 应标记为 CLI 来源")
+	}
+	if TraceLevelOf() != TraceOn {
+		t.Fatalf("--trace on 应得到 on，实得 %v", TraceLevelOf())
+	}
+	SetTraceLevel(TraceOff)
+	if TraceFromCLI() {
+		t.Fatal("SetTraceLevel（配置补位）不应被当成 CLI 来源")
+	}
+	if _, err := a.Parse([]string{"call", "--debug"}); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if !TraceFromCLI() || TraceLevelOf() != TraceOn {
+		t.Fatalf("--debug 应标为 CLI 来源且级别 on，实得 %v/%v", TraceFromCLI(), TraceLevelOf())
+	}
+}

@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -258,9 +259,12 @@ func (s *Server) scheduleBGModelRefresh(ch *config.ChannelConfig, age time.Durat
 	}()
 }
 
-// modelInfosOfChannel 返回某渠道的模型明细：内存缓存 → 落盘缓存（≤24h）→ 现拉 → 仅 ID。
-// 任何一步失败都不报错，保证 /core/fees 永远能渲染。
-func (s *Server) modelInfosOfChannel(ctx context.Context, ch *config.ChannelConfig) []meta.ModelInfo {
+// modelInfosOfChannel 返回某渠道的模型明细：内存缓存 → 落盘缓存（≤24h）→ **仅 ID**。
+//
+// ⚠ 这是**纯读路径**：绝不在请求里现场拉取 `models.list`（W3-93 用户定案）。
+// 拉取归启动预取（ScheduleModelsWarm）与手动「刷新」（/models/refresh）。
+// 缓存未就绪时如实返回「仅 ID」形状，不等待、不阻塞——第二次调用就齐了。
+func (s *Server) modelInfosOfChannel(_ context.Context, ch *config.ChannelConfig) []meta.ModelInfo {
 	if ch == nil || len(ch.Models) == 0 {
 		return nil
 	}
@@ -284,10 +288,8 @@ func (s *Server) modelInfosOfChannel(ctx context.Context, ch *config.ChannelConf
 		s.scheduleBGModelRefresh(ch, time.Since(fetched))
 		return orderInfos(ch, ms)
 	}
-	if fresh := s.fetchModelInfos(ctx, ch); len(fresh) > 0 {
-		return orderInfos(ch, fresh)
-	}
-	// 现拉失败：回退到「只有 ID」的最小形状（档位为空 = 未声明）
+	// 缓存未就绪：返回「只有 ID」的最小形状（档位为空 = 未声明）。
+	// 刻意**不**在这里现拉——读路径负责读，拉取归启动预取与周期刷新。
 	out := make([]meta.ModelInfo, 0, len(ch.Models))
 	for _, id := range ch.Models {
 		if mi, ok := cachedModelInfo(ch.PluginID, id); ok {
@@ -310,4 +312,162 @@ func (s *Server) modelInfoOf(ctx context.Context, ch *config.ChannelConfig, mode
 		}
 	}
 	return meta.ModelInfo{ID: modelID}
+}
+
+// ---- 启动预取（W3-93）----
+//
+// 背景：`/models/detail` 原本在缓存未命中时**同步现拉** `models.list`（要 spawn 插件进程），
+// 于是「查模型列表」这个纯读取操作承担了拉取工作：
+//   - gateway `/v1/models` 并发查 18 个渠道时，冷缓存会把插件进程全部拉起，
+//     一旦累计超时就成批丢渠道（W3-92 现场：245 → 36 条，raccoon/glm/traework 全消失）；
+//   - 面板每开一次费率页也在做同样的事。
+//
+// 改为**读路径不拉取**（用户定案）：
+//   1. core 启动后立即**后台串行**依次对各渠道拉 `models.list`，结果进内存 + 落盘缓存；
+//   2. 查询接口（`/models/detail`、`/v1/models`）**只读缓存**，未命中就返回现有的
+//      「仅 ID」形状，不等、不拉、不阻塞；
+//   3. 缓存新鲜度由后台周期刷新维持，用户手动「刷新」仍走 `/models/refresh`（显式动作）。
+//
+// 刻意**不做等待机制**：首次启动缓存未建全时，用户调用只看到不完整列表——
+// 这比让接口挂住几十秒好得多，且第二次调用就齐了。
+
+// modelsRefreshInterval 后台周期刷新间隔。上游目录变动不频繁，30 分钟足够；
+// 与 modelInfoTTL（10min）配合：TTL 到期后若没赶上周期刷新，退化为「仅 ID」，不影响正确性。
+const modelsRefreshInterval = 30 * time.Minute
+
+// ScheduleModelsWarm 启动后台预取：立即跑一轮，之后每 modelsRefreshInterval 再跑一轮。
+//
+// 串行 + 小间隔（不是并发）：目标是**让缓存有数据**，不是尽快填满；
+// 并发拉起会让冷启动的进程压力陡增，而预取本来就发生在用户还没操作的时候。
+func (s *Server) ScheduleModelsWarm() {
+	if s.Store == nil || s.RT == nil {
+		return // 构造不完整的测试 Server 上不跑真实 IPC
+	}
+	go func() {
+		s.prefetchModelsOnce()
+		t := time.NewTicker(modelsRefreshInterval)
+		defer t.Stop()
+		for range t.C {
+			s.prefetchModelsOnce()
+		}
+	}()
+}
+
+// prefetchModelsOnce 串行把所有启用渠道的 models.list 拉一遍并写缓存。
+func (s *Server) prefetchModelsOnce() {
+	defer func() {
+		// 后台 goroutine 里宁可少刷一轮，也不能让 panic 打崩 core 进程。
+		if rec := recover(); rec != nil {
+			Logf("模型预取异常退出（已忽略）: %v", rec)
+		}
+	}()
+	cfg := s.Store.Get()
+	chans := make([]*config.ChannelConfig, 0, len(cfg.Channels))
+	for _, ch := range cfg.Channels {
+		// 只要渠道启用就必须拉：`models` 为空不等于「没东西可拉」——恰恰相反，
+		// 空列表的渠道（实测 dist 的 workbuddyai / qodercom）正是 models.list 还没跑过，
+		// 按「len(Models)>0」过滤会让它们永远不被预取，/v1/models 里永远没有它们。
+		// 有没有「models.list」能力不由这里判：走 RunBatch 失败就跳过（静默）。
+		if ch != nil && ch.Enabled && ch.PluginID != "" {
+			chans = append(chans, ch)
+		}
+	}
+	// 收集需要拉取的渠道（已新鲜的跳过，避免周期刷新对同一上游反复 spawn）。
+	items := make([]runtime.BatchItem, 0, len(chans))
+	owners := make([]*config.ChannelConfig, 0, len(chans))
+	for _, ch := range chans {
+		if s.modelsFresh(ch) {
+			continue
+		}
+		chCopy := *ch // 配置快照可能被后续 Update 改动，取副本
+		owners = append(owners, &chCopy)
+		items = append(items, runtime.BatchItem{
+			PluginID: ch.PluginID,
+			Group:    ch.ID, // 同渠道实例串行、不同实例并发（W3-24 的真约束是"同一上游别瞬间打一堆"）
+			Method:   "models.list",
+			Params:   map[string]any{"config": s.chCfg(&chCopy)},
+		})
+	}
+	if len(items) == 0 {
+		return
+	}
+	// 走统一的 RunBatch：并发上限与账号同步/统计暖机共享同一个全局闸门（W3-94）。
+	ctx, cancel := context.WithTimeout(context.Background(), runtime.ChatTimeout)
+	defer cancel()
+	msgs, errs := s.RT.RunBatch(ctx, items, runtime.BatchOpts{})
+	for i := range msgs {
+		if errs[i] != nil {
+			// 不静默：单个渠道失败不影响其余，但不能没有痕迹——
+			// 否则上游凭据失效时线上只会看到「/v1/models 缺了这一批」无从定位。
+			Logf("模型预取失败：%s: %v", owners[i].ID, errs[i])
+			continue // 下次周期刷新还会再试
+		}
+		var payload struct {
+			Models []meta.ModelInfo `json:"models"`
+		}
+		if json.Unmarshal(msgs[i].Result, &payload) != nil || len(payload.Models) == 0 {
+			continue
+		}
+		ch := owners[i]
+		cacheModelInfos(ch.PluginID, payload.Models)
+		persistModelCache(s.DataDir, ch.PluginID, payload.Models)
+		// 拉到了也要回写 ch.Models：空列表的渠道就是靠这一步才有「已知模型」，
+		// 否则下轮 modelsFresh 仍会因 Models 为空而再次拉（周期刷新变成空转）。
+		if len(ch.Models) == 0 {
+			ids := make([]string, 0, len(payload.Models))
+			for _, m := range payload.Models {
+				if m.ID != "" {
+					ids = append(ids, m.ID)
+				}
+			}
+			if len(ids) > 0 {
+				id := ch.ID
+				_ = s.Store.Update(func(c *config.Config) error {
+					for _, x := range c.Channels {
+						if x.ID == id && len(x.Models) == 0 {
+							x.Models = ids
+						}
+					}
+					return nil
+				})
+			}
+		}
+		Logf("模型预取：%s %d 个", ch.ID, len(payload.Models))
+	}
+}
+
+// modelsFresh 报告某渠道的明细缓存是否仍在 TTL 内（全部模型 ID 都命中）。
+//
+// 无模型列表（Models 为空）**不是**「新鲜」：那是「还没拉过」。
+// 之前这里直接 return true，合上 prefetch 里「len(Models)>0」的过滤，
+// 空列表渠道就永远不会被预取（W3-93 要解决的正是这类）。
+// 改判据：Models 为空时，落盘缓存里有该插件的 fetched 且还在 TTL 内才算新鲜。
+func (s *Server) modelsFresh(ch *config.ChannelConfig) bool {
+	if ch == nil {
+		return true
+	}
+	if len(ch.Models) == 0 {
+		// 用落盘缓存里的 fetched 当「拉过」的事实（内存里没存 fetched，盘上有）。
+		// ⚠ 桶是**插件级**的（`models-cache.json` 按 pluginID 分桶）；同一插件多实例
+		// （qoder 三区 / workbuddy 双区）共享一个桶，所以「桶新鲜」不等于「这个实例拉过」：
+		// 实测 qodercom 被 qodercn/qoder 的桶顶着，永远不进预取（models=0）。
+		// 判据得看桶里有没有**本实例前缀**的模型——没有就是没拉过。
+		ms, fetched, ok := diskModelInfos(s.DataDir, ch.PluginID)
+		if !ok || time.Since(fetched) >= modelInfoTTL {
+			return false
+		}
+		prefix := ch.ID + "/"
+		for _, m := range ms {
+			if strings.HasPrefix(m.ID, prefix) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, id := range ch.Models {
+		if _, ok := cachedModelInfo(ch.PluginID, id); !ok {
+			return false
+		}
+	}
+	return true
 }

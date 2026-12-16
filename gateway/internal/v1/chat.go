@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"wild-work3/main/gateway/internal/ipc"
@@ -28,6 +29,9 @@ type Handler struct {
 	// Trace 请求/响应落盘（W3-59，WW3_TRACE=1 才非 nil）：排障时能看到
 	// 客户端原始请求体、归一化结果、核心事件流与最终结果。
 	Trace *cli.Tracer
+	// Log 可选日志器（nil 不记）。用于「/v1/models 有哪些渠道没取到」这类
+	// 不能静默的降级事件——否则现场只看到「模型不存在」，无从判断是超时还是真没有。
+	Log *cli.Logger
 }
 
 // Routes 注册 /v1/* 路由。
@@ -360,28 +364,59 @@ func toGenerateRequest(body map[string]any) (*chat.GenerateRequest, error) {
 func (h *Handler) models(w http.ResponseWriter, r *http.Request) {
 	data := []any{}
 	if h.CoreBase != "" {
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		// 整个聚合的预算。取 15s：冷缓存下 core 可能要为每个渠道 spawn 插件取目录
+		// （实测单渠道冷启动可达数百 ms），5s 会让靠后的渠道成批超时。
+		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		defer cancel()
+
+		type chanRow struct {
+			ChannelID string `json:"channel_id"`
+			Enabled   bool   `json:"enabled"`
+			Models    int    `json:"models"`
+		}
+		var chans []chanRow
 		httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, h.CoreBase+"/api/channels", nil)
 		if err == nil {
-			if resp, err := http.DefaultClient.Do(httpReq); err == nil {
-				var chans []struct {
-					ChannelID string `json:"channel_id"`
-					Enabled   bool   `json:"enabled"`
-					Models    int    `json:"models"`
-				}
-				if json.NewDecoder(resp.Body).Decode(&chans) == nil {
-					for _, ch := range chans {
-						if !ch.Enabled || ch.Models == 0 {
-							continue
-						}
-						for _, mi := range h.channelModelInfos(ctx, ch.ChannelID) {
-							data = append(data, buildModelEntry(ch.ChannelID, mi))
-						}
-					}
-				}
+			if resp, rerr := http.DefaultClient.Do(httpReq); rerr == nil {
+				_ = json.NewDecoder(resp.Body).Decode(&chans)
 				resp.Body.Close()
 			}
+		}
+
+		// **并发**拉各渠道明细：串行累加会随渠道数线性超时，越靠后的渠道越容易整批消失
+		// （实测 18 个渠道串行时，1/6 的请求只剩 36 条模型）。
+		// 先按固定顺序占位，再并发填充——输出顺序与渠道顺序一致，与并发完成序无关。
+		active := make([]chanRow, 0, len(chans))
+		for _, ch := range chans {
+			if ch.Enabled && ch.Models > 0 {
+				active = append(active, ch)
+			}
+		}
+		results := make([][]modelDetail, len(active))
+		var wg sync.WaitGroup
+		for i := range active {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				results[i] = h.channelModelInfos(ctx, active[i].ChannelID)
+			}(i)
+		}
+		wg.Wait()
+
+		// 收集并按渠道顺序拼接；超时的渠道结果为空——如实跳过，但记一条日志（不静默）。
+		var missing []string
+		for i, ch := range active {
+			if len(results[i]) == 0 {
+				missing = append(missing, ch.ChannelID)
+				continue
+			}
+			for _, mi := range results[i] {
+				data = append(data, buildModelEntry(ch.ChannelID, mi))
+			}
+		}
+		if len(missing) > 0 && h.Log != nil {
+			h.Log.Errorf("/v1/models：%d 个渠道未取到模型明细（超时或插件无响应）: %s",
+				len(missing), strings.Join(missing, ","))
 		}
 	}
 	writeJSON(w, map[string]any{"object": "list", "data": data})
