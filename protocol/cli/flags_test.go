@@ -234,3 +234,65 @@ func TestDefaultDataDirExample(t *testing.T) {
 type writeCounter struct{ n int }
 
 func (w *writeCounter) Write(p []byte) (int, error) { w.n += len(p); return len(p), nil }
+
+// TestToolDashDashSplit（W3-96）：`tool` 命令的 `--` 之前是 ww3 标准参数、
+// 之后是工具自定义参数，后者原样留在 Args()，不参与标准 FlagSet 解析。
+func TestToolDashDashSplit(t *testing.T) {
+	app := NewApp("x", "test", "call")
+	tc := app.Cmd("tool", "工具入口")
+	command := tc.Str("command", "", "工具 id")
+	data := tc.Str("data", "", "数据目录")
+	if _, err := app.Parse([]string{"tool", "--data", "/d", "--command", "parse", "--", "--config", "abc", "--limit", "5", "--flag"}); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if *command != "parse" || *data != "/d" {
+		t.Fatalf("标准参数: command=%q data=%q", *command, *data)
+	}
+	got := tc.Args()
+	want := []string{"--config", "abc", "--limit", "5", "--flag"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("-- 之后参数应原样保留: %v", got)
+	}
+	// `--` 之前出现位置参数必须报错
+	if _, err := app.Parse([]string{"tool", "stray", "--", "--x"}); err == nil {
+		t.Fatal("-- 之前的位置参数应报错")
+	}
+	// 没有 `--` 时 Args() 为空
+	if _, err := app.Parse([]string{"tool", "--command", "a"}); err != nil || len(tc.Args()) != 0 {
+		t.Fatalf("无 -- 时 Args 应为空: %v %v", err, tc.Args())
+	}
+}
+
+// TestToolHelpRouting（W3-96）：`tool --command <id> --help` 走 ToolHelp（manifest 渲染）；
+// `tool --help` 走命令手册；`--` 之后的 --help 不拦截。
+func TestToolHelpRouting(t *testing.T) {
+	app, hp, _ := newManualApp(t)
+	tc := app.Cmd("tool", "工具入口")
+	tc.Str("command", "", "")
+	tc.Str("data", "", "")
+	tc.ToolHelp = func(command string) string { return "TOOL MANUAL for " + command }
+	if _, err := app.Parse([]string{"tool", "--command", "parse", "--help"}); err != ErrHelp {
+		t.Fatalf("应返回 ErrHelp: %v", err)
+	}
+	if !strings.Contains(hp.String(), "TOOL MANUAL for parse") {
+		t.Fatalf("应按 manifest 渲染工具手册: %q", hp.String())
+	}
+	hp.Reset()
+	if _, err := app.Parse([]string{"tool", "--help"}); err != ErrHelp {
+		t.Fatalf("应返回 ErrHelp: %v", err)
+	}
+	if !strings.Contains(hp.String(), "工具入口") {
+		t.Fatalf("无 --command 时应回落到命令手册: %q", hp.String())
+	}
+	// `--` 之后的 --help 属于工具参数，不触发帮助
+	hp.Reset()
+	if _, err := app.Parse([]string{"tool", "--command", "parse", "--", "--help"}); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if hp.Len() != 0 {
+		t.Fatalf("-- 之后不应触发帮助: %q", hp.String())
+	}
+	if strings.Join(tc.Args(), " ") != "--help" {
+		t.Fatalf("-- 之后应原样保留: %v", tc.Args())
+	}
+}

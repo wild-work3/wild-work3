@@ -30,6 +30,31 @@ type Manifest struct {
 	// Tools 声明本插件提供的可选工具（供下游 agent 经 /tools/<plugin>/<tool> 调用）。
 	// 空表 = 无工具。工具默认不启用（Tool.DefaultEnabled=false），由用户人审后在面板里开启。
 	Tools []Tool `json:"tools,omitempty"`
+	// HTTPRoutes 声明本插件 serve 进程对外暴露的通用 HTTP 路由（W3-95）。
+	// gateway 按 prefix 原路径反代到插件 serve；auth 缺省 admin（走管理鉴权），
+	// "none" 表示无需管理口令（仍受 hostCheck 回环约束）。
+	HTTPRoutes []HTTPRoute `json:"http_routes,omitempty"`
+}
+
+// HTTPRoute 插件声明的通用 HTTP 反代路由（与 UI slot 正交）。
+type HTTPRoute struct {
+	Prefix string `json:"prefix"`         // 以 / 开头；不得与内建路径冲突，全局唯一
+	Auth   string `json:"auth,omitempty"` // admin（缺省）| none
+}
+
+// HasServe 报告插件是否需要 gateway 按需拉起 serve 进程（声明了 UI 或 HTTP 路由）。
+func (m Manifest) HasServe() bool {
+	return (m.UI != nil && m.UI.HasAny()) || len(m.HTTPRoutes) > 0
+}
+
+// HasHTTPRoute 报告是否声明了指定前缀的 HTTP 路由。
+func (m Manifest) HasHTTPRoute(prefix string) bool {
+	for _, r := range m.HTTPRoutes {
+		if r.Prefix == prefix {
+			return true
+		}
+	}
+	return false
 }
 
 // HasChannels 报告本插件是否声明渠道实例（default_channels 或 multi_channels）。
@@ -39,7 +64,6 @@ type Manifest struct {
 func (m Manifest) HasChannels() bool {
 	return len(m.DefaultChannels) > 0 || m.MultiChannels
 }
-
 
 // 插槽（slot）：宿主侧的插入点。插件通过**能力声明**（而非分类字段）注册到零个或多个插槽。
 // 术语约定：宿主侧插入点叫「插槽/slot」，插件侧对应的声明叫「能力」——二者一一对应，
@@ -180,36 +204,54 @@ func contains(list []string, s string) bool {
 
 // Tool 插件声明的一个可选工具（供下游 agent 经 /tools/<plugin>/<tool> 调用）。
 //
-// 工具不是新 RPC 层，而是覆盖在既有控制面方法（capabilities.control）上的**元数据装饰层**：
-// 它把“某个方法”重新包装成一个有描述、有参数 Schema、默认关闭的 agent 工具。
-// 执行路径**只有一条**：`RT.Call(plugin, method, params)` —— 因此并发配额、超时、
-// errkind 分类、trace、日志全部自动继承，不存在任何旁路。
+// 工具是**普通 CLI 命令**：宿主/用户以
 //
-// 淘汰的旧设计（勿恢复）：exec{kind:rpc|cli|http|doc} 四分类。`cli` 会 spawn 插件自身命令、
-// 绕开并发信号量与 errkind；`http` 从未实现；`doc` 不是执行形态而是“没有执行体”。
-// 契约：protocol/docs/PLUGIN_TOOLS.md（W3-66 / W3-67）。
+//	<plugin>.exe tool [ww3 标准开关] --command <tool-id> -- <参数开关...>
 //
-// W3-30 的 systemone.decide / images.generate 是标准可选能力，**不走**本机制（它们有自己的
-// /v1/* 端点与 capabilities.control 声明）。
+// 执行它，插件把结果以单个 JSON 对象写到 stdout（W3-96 定案，取代 W3-67 的
+// “工具只是 capabilities.control 方法的别名”设计）。
+//
+// 参数用 ww3 专用紧凑参数表（**不是 JSON Schema**）：params 是一张
+// `参数名 -> ToolParam` 的扁平映射，参数名即 CLI 开关名；required 内联在每个参数里。
+// 参数类型见 ToolParam* 常量：string/integer/number/boolean/string[]/json，以及
+// 文件类 file/file[]/output_file/output_dir（文件类由 agent-hook 在 HTTP 侧处理）。
+// 契约：protocol/docs/PLUGIN_TOOLS.md（W3-96）。
 type Tool struct {
-	ID              string          `json:"id"`                         // ^[a-z][a-z0-9-]{1,40}$，插件内唯一
-	Description     string          `json:"description"`                // 注入目录/手册/OpenAPI 用的描述
-	Params          json.RawMessage `json:"params,omitempty"`           // 参数 JSON Schema（顶层必为 object）
-	Method          string          `json:"method"`                     // 必填：控制面方法名，必须在 capabilities.control 声明
-	Output          string          `json:"output,omitempty"`           // json | text（空 = json：原样回 result）
-	TimeoutSeconds  int             `json:"timeout_seconds,omitempty"`  // 0 = 用调用方默认
-	DefaultEnabled  bool            `json:"default_enabled,omitempty"`  // 旧 manifest 兼容；新声明使用 enable_policy
-	EnablePolicy    string          `json:"enable_policy,omitempty"`    // required | default_on | default_off；空值兼容旧 default_enabled
-	AccountRequired bool            `json:"account_required,omitempty"` // core 绑定渠道并注入 uid/config
+	ID              string               `json:"id"`                         // ^[a-z][a-z0-9-]{1,40}$，插件内唯一
+	Description     string               `json:"description"`                // 给人/模型看的一行描述
+	Params          map[string]ToolParam `json:"params,omitempty"`           // 扁平参数表（不是 JSON Schema）
+	TimeoutSeconds  int                  `json:"timeout_seconds,omitempty"`  // 0 = 用调用方默认
+	EnablePolicy    string               `json:"enable_policy,omitempty"`    // required | default_on | default_off（缺省 default_off）
+	AccountRequired bool                 `json:"account_required,omitempty"` // 需要账号：宿主选号并注入 --auth/--config
 }
 
-// EffectiveEnablePolicy 兼容旧 manifest；新策略优先于 default_enabled。
+// 工具参数类型（W3-96）。
+const (
+	ToolParamString     = "string"
+	ToolParamInteger    = "integer"
+	ToolParamNumber     = "number"
+	ToolParamBoolean    = "boolean"
+	ToolParamStringList = "string[]"
+	ToolParamJSON       = "json"
+	ToolParamFile       = "file"
+	ToolParamFileList   = "file[]"
+	ToolParamOutputFile = "output_file"
+	ToolParamOutputDir  = "output_dir"
+)
+
+// ToolParam 单个工具参数的声明（W3-96）。
+type ToolParam struct {
+	Type        string   `json:"type"`                  // 必填：上表的工具参数类型之一
+	Required    bool     `json:"required,omitempty"`    // 必填内联在参数里（不用顶层 required 数组）
+	Default     any      `json:"default,omitempty"`     // 可选默认值
+	Description string   `json:"description,omitempty"` // 给人/模型看的说明
+	Enum        []string `json:"enum,omitempty"`        // 可选：string/string[] 的取值枚举
+}
+
+// EffectiveEnablePolicy 返回生效的开关策略（缺省 default_off）。
 func (t Tool) EffectiveEnablePolicy() string {
 	if t.EnablePolicy != "" {
 		return t.EnablePolicy
-	}
-	if t.DefaultEnabled {
-		return ToolRequiredDefaultOn
 	}
 	return ToolRequiredDefaultOff
 }
@@ -220,14 +262,42 @@ const (
 	ToolRequiredDefaultOff = "default_off"
 )
 
-// Tool 的 Output 取值（空串视同 json）。
-//
-// 只有两种：rpc 的 result 本来就是 JSON。`text` 表示“result 是 JSON 字符串，解包成纯文本回”。
-// 曾经的 file / stream 从未实现，已删——要流式请走 capabilities.conversation。
-const (
-	ToolOutputJSON = "json"
-	ToolOutputText = "text"
-)
+// ParamNames 返回参数名（排序，便于帮助/建参稳定）。
+func (t Tool) ParamNames() []string {
+	out := make([]string, 0, len(t.Params))
+	for k := range t.Params {
+		out = append(out, k)
+	}
+	sortStrings(out)
+	return out
+}
+
+// OutputParams 返回声明的输出参数名：output_file（至多一个）与 output_dir（至多一个）。
+func (t Tool) OutputParams() (file, dir string) {
+	for _, k := range t.ParamNames() {
+		switch t.Params[k].Type {
+		case ToolParamOutputFile:
+			if file == "" {
+				file = k
+			}
+		case ToolParamOutputDir:
+			if dir == "" {
+				dir = k
+			}
+		}
+	}
+	return
+}
+
+// HasFileParams 报告是否声明了文件输入参数。
+func (t Tool) HasFileParams() bool {
+	for _, p := range t.Params {
+		if p.Type == ToolParamFile || p.Type == ToolParamFileList {
+			return true
+		}
+	}
+	return false
+}
 
 // ValidToolID 校验工具 id：^[a-z][a-z0-9-]{1,40}$（总长 2~41）。
 func ValidToolID(id string) bool {
@@ -246,25 +316,38 @@ func ValidToolID(id string) bool {
 	return true
 }
 
-// Validate 校验单个工具的声明一致性（id / description / method 必填 / output / params Schema）。
-// 能力级一致性（method ∈ capabilities.control）由调用方（core/conformance）
-// 在拿到完整 manifest 后校验，此处只做结构级校验。
+// ValidParamName 校验工具参数名：^[a-z][a-z0-9_-]*$（作为 CLI 开关 --<name>；下划线保留给
+// 既有字段名如 conversation_id / aspect_ratio）。
+func ValidParamName(name string) bool {
+	if name == "" || name[0] < 'a' || name[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func validToolParamType(t string) bool {
+	switch t {
+	case ToolParamString, ToolParamInteger, ToolParamNumber, ToolParamBoolean,
+		ToolParamStringList, ToolParamJSON, ToolParamFile, ToolParamFileList,
+		ToolParamOutputFile, ToolParamOutputDir:
+		return true
+	}
+	return false
+}
+
+// Validate 校验单个工具的声明一致性（id / description / params / enable_policy / timeout）。
 func (t Tool) Validate() error {
 	if !ValidToolID(t.ID) {
 		return fmt.Errorf("工具 id 非法（要求 ^[a-z][a-z0-9-]{1,40}$）: %q", t.ID)
 	}
 	if strings.TrimSpace(t.Description) == "" {
 		return fmt.Errorf("工具 %s 缺少 description", t.ID)
-	}
-	if strings.TrimSpace(t.Method) == "" {
-		return fmt.Errorf("工具 %s 缺少 method（必须指向一个 capabilities.control 方法）", t.ID)
-	}
-	if t.Output != "" {
-		switch t.Output {
-		case ToolOutputJSON, ToolOutputText:
-		default:
-			return fmt.Errorf("工具 %s: output 非法 %q（应 json|text）", t.ID, t.Output)
-		}
 	}
 	switch t.EnablePolicy {
 	case "", ToolRequired, ToolRequiredDefaultOn, ToolRequiredDefaultOff:
@@ -274,16 +357,108 @@ func (t Tool) Validate() error {
 	if t.TimeoutSeconds < 0 {
 		return fmt.Errorf("工具 %s: timeout_seconds 不能为负", t.ID)
 	}
-	if len(t.Params) > 0 {
-		var v any
-		if err := json.Unmarshal(t.Params, &v); err != nil {
-			return fmt.Errorf("工具 %s: params 不是合法 JSON: %v", t.ID, err)
+	for _, name := range t.ParamNames() {
+		if !ValidParamName(name) {
+			return fmt.Errorf("工具 %s: 参数名 %q 非法（要求 ^[a-z][a-z0-9_-]*$）", t.ID, name)
 		}
-		if _, ok := v.(map[string]any); !ok {
-			return fmt.Errorf("工具 %s: params 必须是 JSON 对象（Schema）", t.ID)
+		p := t.Params[name]
+		if !validToolParamType(p.Type) {
+			return fmt.Errorf("工具 %s: 参数 %s 的 type 非法 %q", t.ID, name, p.Type)
+		}
+		if len(p.Enum) > 0 && p.Type != ToolParamString && p.Type != ToolParamStringList {
+			return fmt.Errorf("工具 %s: 参数 %s 的 enum 只能用于 string/string[]", t.ID, name)
+		}
+		switch p.Type {
+		case ToolParamOutputFile, ToolParamOutputDir:
+			if p.Required {
+				return fmt.Errorf("工具 %s: 输出参数 %s 由工具服务注入，不能声明 required", t.ID, name)
+			}
+		case ToolParamFile, ToolParamFileList:
+			if p.Default != nil {
+				return fmt.Errorf("工具 %s: 文件参数 %s 不能有 default", t.ID, name)
+			}
 		}
 	}
+	return t.ValidateOutputs()
+}
+
+// ValidateOutputs 校验输出参数数量（W3-96）：output_file 与 output_dir 各至多一个且互斥。
+func (t Tool) ValidateOutputs() error {
+	var file, dir string
+	for _, k := range t.ParamNames() {
+		switch t.Params[k].Type {
+		case ToolParamOutputFile:
+			if file != "" {
+				return fmt.Errorf("工具 %s: 最多声明一个 output_file 参数（%s 与 %s 冲突）", t.ID, file, k)
+			}
+			file = k
+		case ToolParamOutputDir:
+			if dir != "" {
+				return fmt.Errorf("工具 %s: 最多声明一个 output_dir 参数（%s 与 %s 冲突）", t.ID, dir, k)
+			}
+			dir = k
+		}
+	}
+	if file != "" && dir != "" {
+		return fmt.Errorf("工具 %s: output_file 与 output_dir 不能同时声明", t.ID)
+	}
 	return nil
+}
+
+// JSONSchema 把紧凑参数表转成 JSON Schema（仅供 LLM 工具注入等消费方使用）。
+// 文件输入按 string（本地路径）暴露；输出参数由工具服务注入，不出现在 schema 中。
+func (t Tool) JSONSchema() json.RawMessage {
+	props := map[string]any{}
+	var required []string
+	for _, name := range t.ParamNames() {
+		p := t.Params[name]
+		if p.Type == ToolParamOutputFile || p.Type == ToolParamOutputDir {
+			continue
+		}
+		obj := map[string]any{}
+		switch p.Type {
+		case ToolParamString, ToolParamFile:
+			obj["type"] = "string"
+		case ToolParamInteger:
+			obj["type"] = "integer"
+		case ToolParamNumber:
+			obj["type"] = "number"
+		case ToolParamBoolean:
+			obj["type"] = "boolean"
+		case ToolParamStringList:
+			obj["type"] = "array"
+			obj["items"] = map[string]any{"type": "string"}
+		case ToolParamFileList:
+			obj["type"] = "array"
+			obj["items"] = map[string]any{"type": "string"}
+		case ToolParamJSON:
+			obj["type"] = "object"
+		}
+		if p.Description != "" {
+			obj["description"] = p.Description
+		}
+		if len(p.Enum) > 0 {
+			if p.Type == ToolParamStringList {
+				obj["items"].(map[string]any)["enum"] = p.Enum
+			} else {
+				obj["enum"] = p.Enum
+			}
+		}
+		if p.Default != nil {
+			obj["default"] = p.Default
+		}
+		props[name] = obj
+		if p.Required {
+			required = append(required, name)
+		}
+	}
+	root := map[string]any{"type": "object", "properties": props}
+	if len(required) > 0 {
+		sortStrings(required)
+		root["required"] = required
+	}
+	b, _ := json.Marshal(root)
+	return b
 }
 
 // ModelInfo 模型信息（models.list，PLUGIN_PROTOCOL §5.2）。允许 null 的字段用指针/零值区分。
@@ -398,4 +573,13 @@ type AccountInfo struct {
 	// AuthFile 是凭据标识（<data>/auths/<auth_file>.json，无后缀）。
 	// 它是账号在主程序与插件之间的唯一稳定标示（UID 可能跨区重名，见 PLUGIN_CLI §5.2）。
 	AuthFile string `json:"auth_file,omitempty"`
+}
+
+// sortStrings 小规模插入排序（避免为一个辅助函数引入排序依赖差异）。
+func sortStrings(a []string) {
+	for i := 1; i < len(a); i++ {
+		for j := i; j > 0 && a[j] < a[j-1]; j-- {
+			a[j], a[j-1] = a[j-1], a[j]
+		}
+	}
 }

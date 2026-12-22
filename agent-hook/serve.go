@@ -10,8 +10,10 @@ import (
 	"embed"
 	"io/fs"
 	"net/http"
+	"os"
 	"time"
 
+	"wild-work3/main/agent-hook/internal/tools"
 	"wild-work3/main/protocol/cli"
 )
 
@@ -20,9 +22,8 @@ var uiFS embed.FS
 
 // runServe 起仪表盘 HTTP 服务（`agent-hook serve --listen 127.0.0.1:0`）。
 //
-// 页面内容 = 工具总线（开关 + 调用台账）：开关读写 core 的 /core/tools/config，
-// 台账读 /core/tools/log。两者都是**相对宿主 origin** 的绝对路径——因为这些请求由
-// 浏览器（宿主页面里的 iframe）发出，不是插件进程发出，所以走 gateway 的 /core 反代。
+// 页面内容 = 工具总线（开关 + 调用台账）：页面内相对路径请求本插件 serve 的
+// /api/tools*（由 gateway 的 /ext/agent/* 反代到本插件），不再走 core。
 func runServe(listen, dataDir string) error {
 	ln, addr, err := cli.ListenLoopback(listen)
 	if err != nil {
@@ -39,8 +40,11 @@ func runServe(listen, dataDir string) error {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	})
-	mux.Handle("/", http.FileServer(http.FS(sub)))
+	// 工具总线 HTTP 面（W3-95）：/tools/*、/tool_downloads/*、/api/tools*。
 	log := newLogger(dataDir)
+	ts := &tools.Server{Store: tools.NewStore(dataDir), CoreURL: os.Getenv("WW3_CORE_URL"), Logf: log.Infof}
+	ts.Routes(mux)
+	mux.Handle("/", http.FileServer(http.FS(sub)))
 	defer log.Close()
 	log.Infof("仪表盘 serve 就绪 %s", addr)
 	return cli.ServeWeb(ln, addr, mux, log, 3*time.Second)

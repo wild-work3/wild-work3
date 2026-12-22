@@ -23,6 +23,12 @@
   <label class="guard-toggle"><input id="loopGuard" type="checkbox" disabled> 启用防癫</label>
 </section>
 <section class="card">
+  <h2>工具文件存储</h2>
+  <p class="hint">工具 API 上传/下载文件目录（由 agent-hook 维护，不自动清理）。一键清理只删除 mtime 超过 1 天的文件。</p>
+  <div id="storageInfo" class="hint">读取中…</div>
+  <div class="actions"><button class="btn" id="storageRefresh">刷新</button><button class="btn" id="storageClean">一键清理（>1天）</button></div>
+</section>
+<section class="card">
   <h2>Sanitize 规则覆盖</h2>
   <p class="hint">仅编辑用户覆盖规则；留空表示清除覆盖，恢复内置规则。格式为 {"rules":{"规则ID":{…}}}，空对象可删除同名默认规则。保存后通知 gateway 重载。</p>
   <div id="summary" class="hint"></div>

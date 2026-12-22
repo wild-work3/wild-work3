@@ -143,9 +143,6 @@ type Config struct {
 	DailyGrantBufferSec int `json:"daily_grant_buffer_sec,omitempty"`
 	// Hooks 拦截器链（W3-25）：按 Order 升序执行，请求正向、响应事件反向。
 	Hooks []*HookConfig `json:"hooks,omitempty"`
-	// Tools 插件工具的启用开关（manifest.tools 默认不启用，人审后开；W3-61 技能注入）。
-	// 键 "<plugin_id>/<tool_id>"；true=开、false=显式关、缺键=回落 manifest 的 default_enabled。
-	Tools map[string]bool `json:"tools,omitempty"`
 
 	// 自动签到 / 保活时间（旧版 schedule 段，由 core 内置调度器执行）。
 	CheckinTimes   []string `json:"checkin_times,omitempty"`   // ["09:00","21:00"]

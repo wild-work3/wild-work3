@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -24,12 +25,13 @@ type uiRT struct {
 
 // pluginWebSpecs 是 core /api/plugins/web 的一条快照（exe/args 只经回环，不给浏览器）。
 type pluginWebSpecs struct {
-	ID      string   `json:"id"`
-	Version string   `json:"version"`
-	UI      *meta.UI `json:"ui"`
-	Exe     string   `json:"exe"`
-	Args    []string `json:"args"`
-	// Env 是 core 下发的额外环境变量（目前只有代理，W3-80）。
+	ID         string           `json:"id"`
+	Version    string           `json:"version"`
+	UI         *meta.UI         `json:"ui"`
+	HTTPRoutes []meta.HTTPRoute `json:"http_routes,omitempty"`
+	Exe        string           `json:"exe"`
+	Args       []string         `json:"args"`
+	// Env 是 core 下发的额外环境变量（代理 W3-80 + WW3_CORE_URL W3-95）。
 	// 面板拉上游（会话列表/历史）必须与对话走同一个出口。
 	Env map[string]string `json:"env,omitempty"`
 }
@@ -58,10 +60,10 @@ func (u *uiRT) refreshPluginWeb() error {
 	}
 	pls := make([]webproc.Plugin, 0, len(specs))
 	for _, s := range specs {
-		if s.UI == nil || !s.UI.HasAny() {
+		if (s.UI == nil || !s.UI.HasAny()) && len(s.HTTPRoutes) == 0 {
 			continue
 		}
-		pls = append(pls, webproc.Plugin{ID: s.ID, Version: s.Version, UI: s.UI, Exe: s.Exe, Args: s.Args, Env: s.Env})
+		pls = append(pls, webproc.Plugin{ID: s.ID, Version: s.Version, UI: s.UI, HTTPRoutes: s.HTTPRoutes, Exe: s.Exe, Args: s.Args, Env: s.Env})
 	}
 	u.wpm.Sync(pls)
 	u.webSnapshotReady.Store(true)
@@ -112,6 +114,36 @@ func (u *uiRT) ensurePluginWeb(ctx context.Context, id string) *url.URL {
 // extTarget 供反代器调用：命中 /ext/<id>/* 时取目标并触发按需启动。
 func (u *uiRT) extTarget(id string) *url.URL {
 	return u.ensurePluginWeb(context.Background(), id)
+}
+
+// matchRoute 按 manifest.http_routes 匹配一个外部路径（W3-95，不触发启动）。
+// 命中返回 (插件 ID, auth 模式)；prefix 匹配 path == prefix 或 path 以 prefix+"/" 开头。
+func (u *uiRT) matchRoute(path string) (pluginID, auth string) {
+	var bestLen int
+	for _, p := range u.wpm.Plugins() {
+		for _, r := range p.HTTPRoutes {
+			if r.Prefix == "" || !strings.HasPrefix(path, r.Prefix) {
+				continue
+			}
+			if len(path) > len(r.Prefix) && path[len(r.Prefix)] != '/' {
+				continue
+			}
+			if len(r.Prefix) > bestLen {
+				bestLen = len(r.Prefix)
+				pluginID, auth = p.ID, r.Auth
+			}
+		}
+	}
+	return pluginID, auth
+}
+
+// routeTarget 匹配并确保插件 serve 已启动（命中时按需拉起）。
+func (u *uiRT) routeTarget(path string) (pluginID string, target *url.URL, auth string) {
+	pluginID, auth = u.matchRoute(path)
+	if pluginID == "" {
+		return "", nil, ""
+	}
+	return pluginID, u.ensurePluginWeb(context.Background(), pluginID), auth
 }
 
 // uiEnsureHandler POST /gw/ui/ensure {plugin_id} → 启动并返回端口/状态。

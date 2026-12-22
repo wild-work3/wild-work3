@@ -162,7 +162,7 @@ func TestSlots(t *testing.T) {
 	m3 := Manifest{
 		Capabilities: Capabilities{Conversation: []string{"hook.stream"}, Control: []string{"guard.check"}},
 		UI:           &UI{Main: []Slot{{ID: "a", Title: "A", Entry: "a.html"}}},
-		Tools:        []Tool{{ID: "check-text", Description: "d", Method: "guard.check"}},
+		Tools:        []Tool{{ID: "check-text", Description: "d"}},
 	}
 	eq(m3.Slots(), "hook", "dashboard", "tool")
 	// 空 manifest：无任何插槽

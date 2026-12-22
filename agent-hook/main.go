@@ -102,7 +102,7 @@ func main() {
 
 // serve 按运行形态跑协议本体。
 func serve(d *hook.Daemon, dataDir string) error {
-	_ = dataDir
+	d.DataDir = dataDir
 	log := newLogger(dataDir)
 	defer log.Close()
 	hook.Log = log

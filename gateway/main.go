@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httputil"
 	"net/url"
 	"os"
 	"os/exec"
@@ -22,7 +23,6 @@ import (
 	"wild-work3/main/gateway/internal/proxy"
 	"wild-work3/main/gateway/internal/registry"
 	"wild-work3/main/gateway/internal/store"
-	"wild-work3/main/gateway/internal/tools"
 	"wild-work3/main/gateway/internal/tray"
 	"wild-work3/main/gateway/internal/v1"
 	"wild-work3/main/gateway/internal/webproc"
@@ -32,7 +32,7 @@ import (
 	"wild-work3/main/rules/ruleset"
 )
 
-const gatewayVersion = "0.9.5"
+const gatewayVersion = "0.9.6"
 
 // protocolVersion 当前 IPC 协议版本（版本门比较基准，与 main/protocol 保持一致）。
 const protocolVersion = 1
@@ -208,7 +208,7 @@ func main() {
 	h := &v1.Handler{IPC: coreIPC, KeyFn: func() string { return cfgStore.Get().APIKey }, CoreBase: coreBase,
 		Version: map[string]string{"gateway": gatewayVersion},
 		Trace:   cli.Trace(data, "gateway"), // WW3_TRACE=1 时落请求/响应（W3-59）
-		Log:     log} // /v1/models 取不到某些渠道时记一条，避免"静默缺模型"
+		Log:     log}                        // /v1/models 取不到某些渠道时记一条，避免"静默缺模型"
 
 	st := store.New(plugins)
 	gws := &gw.Server{Store: st, Version: map[string]string{"gateway": gatewayVersion, "protocol": strconv.Itoa(protocolVersion)},
@@ -246,8 +246,6 @@ func main() {
 	mux := http.NewServeMux()
 	h.Routes(mux)
 	gws.Routes(mux)
-	// 插件工具总线（agent-facing，W3-61 技能注入）：/tools/* 走 IPC 调 core（不绕 HTTP 回环）。
-	(&tools.Handler{IPC: coreIPC}).Routes(mux)
 	// gateway 安全/生命周期端点（登录、会话、状态、配置、自启）
 	mux.HandleFunc("/gw/session", gwSession(cfgStore))
 	mux.HandleFunc("/gw/login", gwLogin(cfgStore))
@@ -283,6 +281,31 @@ func main() {
 	mux.Handle("/core/", px.Handler())
 	mux.Handle("/ext/", px.Handler())
 	shellRoutes(mux)
+	// 插件通用 HTTP 路由（manifest.http_routes，W3-95）：原路径透传到插件 serve。
+	pluginRouteHandler = func(w http.ResponseWriter, r *http.Request) bool {
+		id, target, _ := ui.routeTarget(r.URL.Path)
+		if id == "" {
+			return false
+		}
+		if target == nil {
+			http.Error(w, "插件 HTTP 服务未就绪: "+id, http.StatusNotFound)
+			return true
+		}
+		rp := &httputil.ReverseProxy{
+			Rewrite: func(pr *httputil.ProxyRequest) {
+				pr.Out.URL.Scheme = target.Scheme
+				pr.Out.URL.Host = target.Host
+				pr.Out.Host = target.Host
+				pr.Out.Header.Set("X-WW3-Upstream", "ext:"+id)
+			},
+			FlushInterval: -1,
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				http.Error(w, "插件 HTTP 服务不可用: "+err.Error(), http.StatusBadGateway)
+			},
+		}
+		rp.ServeHTTP(w, r)
+		return true
+	}
 
 	// 健康探测端点（旧版 `GET /healthz` 无鉴权、`GET /status` 带鉴权）。
 	// gateway 是唯一对外 origin，外部探活不应该需要 admin 口令，所以两者都豁免鉴权。

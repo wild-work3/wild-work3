@@ -85,7 +85,26 @@ type Manager struct {
 	refresh map[string]*refreshFlight // core 内同一凭据的在途刷新
 	workDir string
 	dataDir string
+	coreURL string      // core 内部回环 API 基址（注入插件环境变量 WW3_CORE_URL，W3-95）
 	log     *cli.Logger // 可选：core 注入后拦截器链的告警写入 core.log
+}
+
+// SetCoreURL 设置 core 内部回环 API 基址（插件进程通过 WW3_CORE_URL 访问 /internal/*）。
+func (m *Manager) SetCoreURL(u string) {
+	m.mu.Lock()
+	m.coreURL = u
+	m.mu.Unlock()
+}
+
+// coreEnv 返回注入插件子进程的 core 回环地址（空则不下发）。
+func (m *Manager) coreEnv() []string {
+	m.mu.Lock()
+	u := m.coreURL
+	m.mu.Unlock()
+	if u == "" {
+		return nil
+	}
+	return []string{"WW3_CORE_URL=" + u}
 }
 
 // SetLogger 注入日志器（拦截器链的降级/失败告警需要落到 core.log）。
@@ -298,7 +317,7 @@ func looksLegacyPluginDir(dir string) bool {
 
 // ManifestSnapshot 聚合所有插件 manifest 的磁盘缓存（<data>/manifests.json，派生快照）。
 //
-// 只用于展示/服务（/core/tools、gateway 对表），**运行时事实仍是内存里的 Plugin.Met**（W3-58
+// 只用于展示/服务（agent-hook 注入、gateway 对表），**运行时事实仍是内存里的 Plugin.Met**（W3-58
 // 「manifest 只放内存」）；本文件在 Discover / 安装 / 卸载 / 升级后重建，绝不反向作为运行依据。
 type ManifestSnapshot struct {
 	Version     int                      `json:"version"`
@@ -602,7 +621,7 @@ func (m *Manager) call(ctx context.Context, group, pluginID, method string, para
 		// 不传则退回 exe 目录，而 exe 在版本目录里，升级一次凭据就“消失”。
 		// Args 前缀来自 entry.json（多文件/解释器插件），后面才是子命令与 --data。
 		Args: append(append([]string{}, p.Args...), plugin.ModeCall, "--data", m.PluginDataDir(pluginID)),
-		Env:  append([]string{"WW3_DATA=" + m.PluginDataDir(pluginID)}, debugEnv()...),
+		Env:  append(append([]string{"WW3_DATA=" + m.PluginDataDir(pluginID)}, debugEnv()...), m.coreEnv()...),
 	}, method, params, cb)
 }
 
@@ -1090,3 +1109,125 @@ func (m *Manager) RunBatch(ctx context.Context, items []BatchItem, opts BatchOpt
 	wg.Wait()
 	return out, errs
 }
+
+// ToolExecOptions 一次工具 CLI 调用请求（W3-96：工具 = 普通 CLI 命令，args 进、stdout 出）。
+type ToolExecOptions struct {
+	Command string            // 工具 id（--command 的值）
+	Args    []string          // `tool ... -- <args>` 中 `--` 之后的工具自定义参数（agent-hook 已转换好）
+	DataDir string            // --data（缺省 m.pluginDataDir）
+	Auth    string            // --auth（选中账号的插件侧 uid；空则不传）
+	Config  string            // --config（渠道有效配置 JSON；空则不传）
+	Proxy   string            // --proxy（仅当渠道未显式配置代理时由 core 注入时为非空）
+	Trace   string            // --trace（空则不传，交给环境变量）
+	Env     map[string]string // 附加环境变量（WW3_TRACE 等），在 core 环境之上
+	Timeout time.Duration     // 0 = DefaultTimeout；超时后强杀进程
+}
+
+// ToolExecResult 工具 CLI 执行结果。
+type ToolExecResult struct {
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	TimedOut bool   `json:"timed_out"`
+	Duration int64  `json:"duration_ms"`
+}
+
+// ToolStdoutMax 是工具 stdout 读取上限（超出的部分丢弃并标记截断，由调用方按坏 JSON 处理）。
+const ToolStdoutMax = 8 << 20
+
+// RunTool 按 W3-96 契约以普通 CLI 方式执行插件工具命令：
+//
+//	<exe> [entry args] tool [--data D] [--auth A] [--config C] [--proxy P] [--trace T] --command <id> -- <args...>
+//
+// stdout 由调用方解析为单个 JSON 对象；stderr 为诊断；退出码语义由 agent-hook 映射。
+// 与 RT.Call 不同，这里**不**走 call / JSONL 协议——工具就是普通命令行。
+func (m *Manager) RunTool(ctx context.Context, pluginID string, o ToolExecOptions) (*ToolExecResult, error) {
+	m.mu.Lock()
+	p, ok := m.plugins[pluginID]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("插件未安装: %s", pluginID)
+	}
+	if o.Timeout <= 0 {
+		o.Timeout = DefaultTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+	// 每插件并发上限（同 call 的配额）；工具不走后台批处理闸门，但受 max_workers 约束。
+	if err := m.acquire(ctx, pluginID, p.Met.Execution.MaxWorkers); err != nil {
+		return nil, err
+	}
+	defer m.release(pluginID)
+
+	argv := append([]string{}, p.Args...)
+	argv = append(argv, "tool", "--data", m.PluginDataDir(pluginID))
+	if o.Auth != "" {
+		argv = append(argv, "--auth", o.Auth)
+	}
+	if o.Config != "" {
+		argv = append(argv, "--config", o.Config)
+	}
+	if o.Proxy != "" {
+		argv = append(argv, "--proxy", o.Proxy)
+	}
+	if o.Trace != "" {
+		argv = append(argv, "--trace", o.Trace)
+	}
+	argv = append(argv, "--command", o.Command, "--")
+	argv = append(argv, o.Args...)
+
+	env := append([]string{}, "WW3_DATA="+m.PluginDataDir(pluginID))
+	env = append(env, debugEnv()...)
+	env = append(env, m.coreEnv()...)
+	for k, v := range o.Env {
+		env = append(env, k+"="+v)
+	}
+	cmd := exec.CommandContext(ctx, p.Exe, argv...)
+	cmd.Env = append(os.Environ(), env...)
+	var out, errb limitedBuffer
+	out.limit, errb.limit = ToolStdoutMax, 1<<20
+	cmd.Stdout, cmd.Stderr = &out, &errb
+	start := time.Now()
+	runErr := cmd.Run()
+	dur := time.Since(start).Milliseconds()
+	res := &ToolExecResult{Stdout: out.String(), Stderr: errb.String(), Duration: dur}
+	if ctx.Err() == context.DeadlineExceeded {
+		res.TimedOut = true
+		res.ExitCode = -1
+		return res, nil
+	}
+	if runErr != nil {
+		var ee *exec.ExitError
+		if errors.As(runErr, &ee) {
+			res.ExitCode = ee.ExitCode()
+			return res, nil
+		}
+		// 启动失败（exe 不存在/权限等）
+		return nil, runErr
+	}
+	return res, nil
+}
+
+// limitedBuffer 是有读取上限的 bytes.Buffer（超出部分丢弃并标记 truncated）。
+type limitedBuffer struct {
+	buf       []byte
+	limit     int
+	truncated bool
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if len(b.buf) < b.limit {
+		n := b.limit - len(b.buf)
+		if n > len(p) {
+			n = len(p)
+		}
+		b.buf = append(b.buf, p[:n]...)
+		if n < len(p) {
+			b.truncated = true
+		}
+	} else {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+func (b *limitedBuffer) String() string { return string(b.buf) }

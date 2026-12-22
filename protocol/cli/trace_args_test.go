@@ -2,6 +2,7 @@ package cli
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -171,5 +172,24 @@ func TestTraceFromCLIFlag(t *testing.T) {
 	}
 	if !TraceFromCLI() || TraceLevelOf() != TraceOn {
 		t.Fatalf("--debug 应标为 CLI 来源且级别 on，实得 %v/%v", TraceFromCLI(), TraceLevelOf())
+	}
+}
+
+// TestTraceDoesNotScanAfterDashDash（W3-96）：`--` 之后是工具自定义参数，不能被当作 --trace。
+func TestTraceDoesNotScanAfterDashDash(t *testing.T) {
+	defer SetTraceLevel(TraceOff)
+	a := NewApp("x", "test", "call")
+	tc := a.Cmd("tool", "工具入口")
+	tc.Str("command", "", "")
+	tc.Str("data", "", "")
+	SetTraceLevel(TraceOff)
+	if _, err := a.Parse([]string{"tool", "--command", "p", "--", "--trace", "gone"}); err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if TraceLevelOf() != TraceOff {
+		t.Fatalf("-- 之后的 --trace 不应生效: %v", TraceLevelOf())
+	}
+	if strings.Join(tc.Args(), " ") != "--trace gone" {
+		t.Fatalf("-- 之后应原样保留: %v", tc.Args())
 	}
 }

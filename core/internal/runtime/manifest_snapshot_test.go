@@ -14,7 +14,7 @@ func TestManifestSnapshotRoundtrip(t *testing.T) {
 	data := t.TempDir()
 	m := New(t.TempDir(), data)
 	m.Register(&Plugin{Met: meta.Manifest{ID: "glm", Version: "2.0.0",
-		Tools: []meta.Tool{{ID: "image", Description: "生图", Method: "images.generate"}}}})
+		Tools: []meta.Tool{{ID: "image", Description: "生图"}}}})
 	m.Register(&Plugin{Met: meta.Manifest{ID: "agent", Version: "1.0.0"}})
 
 	if err := m.WriteManifestSnapshot(); err != nil {

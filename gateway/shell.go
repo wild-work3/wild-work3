@@ -7,6 +7,9 @@ import (
 	"net/http"
 )
 
+// pluginRouteHandler 由 main 注入：命中 manifest.http_routes 时原路径反代到插件 serve（W3-95）。
+var pluginRouteHandler func(w http.ResponseWriter, r *http.Request) bool
+
 //go:embed all:web
 var shellFS embed.FS
 
@@ -33,8 +36,13 @@ func shellRoutes(mux *http.ServeMux) {
 	uiSub, _ := fs.Sub(root, "ui")
 	mux.Handle("/gw/ui/", http.StripPrefix("/gw/ui/", http.FileServer(http.FS(uiSub))))
 
-	// / 与 /index.html → 宿主
+	// / 与 /index.html → 宿主；其余未匹配路径先查插件通用 HTTP 路由（manifest.http_routes，W3-95）。
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if pluginRouteHandler != nil {
+			if pluginRouteHandler(w, r) {
+				return
+			}
+		}
 		if r.URL.Path != "/" && r.URL.Path != "/index.html" {
 			http.NotFound(w, r)
 			return

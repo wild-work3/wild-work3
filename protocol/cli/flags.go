@@ -39,6 +39,8 @@ type Command struct {
 	Doc      string   // 详细段落（`<exe> <cmd> --help` 里显示，可多行；可空）
 	Examples []string // 手工示例命令；为空则用 exampleLine 从已注册开关合成
 	FS       *flag.FlagSet
+	toolArgs []string                    // `tool` 命令 `--` 之后的工具自定义参数（W3-96）
+	ToolHelp func(command string) string // `tool --command <id> --help` 的手册渲染（W3-96）
 	app      *App
 }
 
@@ -51,6 +53,14 @@ type App struct {
 	Help  io.Writer // 帮助与 --version → stdout（nil 时用 os.Stdout）
 	cmds  []*Command
 	ver   func() string // --version 输出行（未注册则不认这个开关）
+}
+
+// AssignToolHelp 为 `tool` 命令注册「按工具 id 渲染参数手册」的回调（W3-96）。
+// 插件把 manifest.tools[] 传进来，用 meta.RenderToolHelp 渲染——手册与 manifest 同源。
+func (a *App) AssignToolHelp(fn func(command string) string) {
+	if c := a.find("tool"); c != nil {
+		c.ToolHelp = fn
+	}
 }
 
 // SetVersion 注册 `--version`：任意位置出现即把版本行打到 **stdout** 并结束（返回 ErrHelp，
@@ -407,9 +417,13 @@ func (a *App) Parse(args []string) (*Command, error) {
 		}
 		return a.findRun(a.Def)
 	}
-	// --version 不看命令：`wild-work3 --version` 与 `wild-work3 serve --version` 都要能查
+	// --version 不看命令：`wild-work3 --version` 与 `wild-work3 serve --version` 都要能查。
+	// `--` 之后是工具自定义参数（W3-96），不扫描。
 	if a.ver != nil {
 		for _, s := range args {
+			if s == "--" {
+				break
+			}
 			if s == "--version" {
 				fmt.Fprintln(a.helpW(), a.ver())
 				return nil, ErrHelp
@@ -431,6 +445,38 @@ func (a *App) Parse(args []string) (*Command, error) {
 		return nil, err
 	}
 	c.FS.SetOutput(a.errW()) // 解析错误走 stderr，帮助走 stdout（两者在 Cmd() 之后可能被子命令改过）
+	c.SetToolArgs(nil)
+	if c.Name == "tool" {
+		// `--` 之前是 ww3 标准参数，之后是工具自定义参数（由 tool 命令自行按 manifest 解释）。
+		pre := rest
+		if i := indexOf(rest, "--"); i >= 0 {
+			pre = rest[:i]
+		}
+		if hasHelpFlag(pre) {
+			// `tool --command <id> --help`：按 manifest 渲染该工具的参数手册；
+			// `tool --help`（无 --command）：回落到命令手册。
+			cmdID := flagValue(pre, "command")
+			if cmdID != "" && c.ToolHelp != nil {
+				fmt.Fprintln(a.helpW(), c.ToolHelp(cmdID))
+				return nil, ErrHelp
+			}
+			a.cmdUsage(c)
+			return nil, ErrHelp
+		}
+		if i := indexOf(rest, "--"); i >= 0 {
+			if err := c.FS.Parse(rest[:i]); err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					return nil, ErrHelp
+				}
+				return nil, err
+			}
+			if c.FS.NArg() > 0 {
+				return nil, fmt.Errorf("命令 %s 在 -- 之前不接受位置参数，多余: %v", name, c.FS.Args())
+			}
+			c.SetToolArgs(rest[i+1:])
+			return c, nil
+		}
+	}
 	if err := c.FS.Parse(rest); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, ErrHelp
@@ -501,6 +547,44 @@ func wrapHead(s string, width int) string {
 
 // Name 返回所选命令名（便于 switch）。
 func (c *Command) CmdName() string { return c.Name }
+
+// SetToolArgs 记录 `tool -- ...` 中 `--` 之后的工具自定义参数（W3-96）。
+func (c *Command) SetToolArgs(a []string) { c.toolArgs = a }
+
+// Args 返回 `--` 之后未解析的参数（仅 `tool` 命令使用）。
+func (c *Command) Args() []string { return c.toolArgs }
+
+func indexOf(list []string, s string) int {
+	for i, v := range list {
+		if v == s {
+			return i
+		}
+	}
+	return -1
+}
+
+// hasHelpFlag 报告 args 里是否含 --help / -h（不含值形式）。
+func hasHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			return true
+		}
+	}
+	return false
+}
+
+// flagValue 从原始 argv 里取 `--name value` 或 `--name=value` 的值。
+func flagValue(args []string, name string) string {
+	for i, a := range args {
+		if a == "--"+name && i+1 < len(args) {
+			return args[i+1]
+		}
+		if strings.HasPrefix(a, "--"+name+"=") {
+			return strings.TrimPrefix(a, "--"+name+"=")
+		}
+	}
+	return ""
+}
 
 // ConfigArg 解析 --config 的取值：以 "@" 开头则读该文件内容，否则原样返回。
 //

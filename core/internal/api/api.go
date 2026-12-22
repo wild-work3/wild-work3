@@ -41,6 +41,8 @@ type Server struct {
 	Log    *cli.Logger // 可选：账号同步等运行事件落 core 日志（nil 时不记）
 	// DataDir core 数据根（安装根/data）。供模型明细落盘缓存（W3-60 第二轮：费率页提速）。
 	DataDir string
+	// Listen 管理面监听地址（127.0.0.1:port），用于向插件下发 WW3_CORE_URL。
+	Listen string
 
 	// fbMu/fbRing 降级记录环形缓冲（旧版 stats.Fallbacks，上限 200 条，最新在前）。
 	// 纯内存：降级是当日运维事件，跨重启保留意义不大，且落盘会与 stat 记账口径重叠。
@@ -116,10 +118,11 @@ func (s *Server) Handler() http.Handler {
 	// UI 平台化：供 gateway 直接拉取（不经 /core 反代）的插件 Web 启动快照。
 	// 内含 exe/args（绝对路径/解释器参数），只应经本机回环被 gateway 消费，绝不给浏览器。
 	mux.HandleFunc("/api/plugins/web", s.get(s.pluginWebSpecs))
-	// 插件工具总线（W3-61 技能注入）：列表 + 开关；执行走 gateway 的 /tools/*（IPC 转发）。
-	mux.HandleFunc("/api/tools", s.get(s.tools))
-	mux.HandleFunc("/api/tools/config", s.post(s.toolsConfig))
-	mux.HandleFunc("/api/tools/log", s.get(s.toolsLog)) // 工具调用台账（汇总 + 最近 N 条）
+	// 插件内部回环 API（不映射到 /api，gateway 的 /core/* 反代到 /api/* 因此浏览器不可达）：
+	// agent-hook 通过它们读 manifest 汇总与调用插件方法（W3-95）。
+	mux.HandleFunc("/internal/plugins", s.get(s.internalPlugins))
+	mux.HandleFunc("/internal/invoke", s.post(s.internalInvoke))
+	mux.HandleFunc("/internal/tool-exec", s.post(s.internalToolExec))
 	// core 作为 UI 组件上报自己的标签（主面板 4 个 + 设置 1 个），供 gateway 宿主渲染导航。
 	mux.HandleFunc("/api/ui/slots", s.get(s.coreUISlots))
 	// 登录授权（authflow 契约；前端按范式决定 UI，core 只转发不认渠道）
@@ -1239,18 +1242,25 @@ func (s *Server) pluginWebSpecs(w http.ResponseWriter, r *http.Request) error {
 	// 拿不到 core 的代理配置 —— 后果是「对话正常（core 下发 channel_config），
 	// 但面板拉会话列表直连超时」。这里把代理以环境变量形式下发，
 	// gateway 原样传给 serve 子进程；插件自己决定是否使用（W3-73 定案 2）。
-	env := s.proxyEnv()
+	env := map[string]string{}
+	for k, v := range s.proxyEnv() {
+		env[k] = v
+	}
+	if s.Listen != "" {
+		env["WW3_CORE_URL"] = "http://" + s.Listen
+	}
 	out := make([]map[string]any, 0, len(s.RT.Plugins()))
 	for _, p := range s.RT.Plugins() {
-		if !p.Met.UI.HasAny() {
+		if !p.Met.HasServe() {
 			continue
 		}
 		item := map[string]any{
-			"id":      p.Met.ID,
-			"version": p.Met.Version,
-			"ui":      p.Met.UI,
-			"exe":     p.Exe,
-			"args":    p.Args,
+			"id":          p.Met.ID,
+			"version":     p.Met.Version,
+			"ui":          p.Met.UI,
+			"http_routes": p.Met.HTTPRoutes,
+			"exe":         p.Exe,
+			"args":        p.Args,
 		}
 		if len(env) > 0 {
 			item["env"] = env

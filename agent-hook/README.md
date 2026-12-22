@@ -25,3 +25,14 @@ go build -o dist/agent-hook.exe ./agent-hook           # Windows 上只构建本
 - [协议契约 ww3-protocol](https://github.com/wild-work3/ww3-protocol)：[拦截器流契约](https://github.com/wild-work3/ww3-protocol/blob/main/docs/HOOK_PROTOCOL.md)、[插件接口](https://github.com/wild-work3/ww3-protocol/blob/main/docs/PLUGIN_PROTOCOL.md)、[CLI 契约](https://github.com/wild-work3/ww3-protocol/blob/main/docs/PLUGIN_CLI.md)。构建本插件不依赖此仓的 Go module。
 - [插件市场 ww3-ext-registry](https://github.com/wild-work3/ww3-ext-registry)：插件注册文件；手动安装亦可使用。
 - [契约验证工具 ww3-conformance](https://github.com/wild-work3/ww3-conformance)：独立自检 CLI；可用 `examples/agent.json` 描述文件检查 hook 契约，构建本插件不依赖它。
+
+## 工具总线 HTTP 面（W3-96）
+
+本插件（作为 `agent`）同时承载通用 HTTP 路由 `/tools/*`（工具目录/详情/执行）与 `/tool_downloads/*`（产物下载），
+并由 gateway 按 `manifest.http_routes` 原路径反代。工具调用在 HTTP 侧被转换成对插件**普通 CLI 命令**的调用：
+
+- manifest `tools[]` 声明工具 `id`/`description`/`params`（紧凑参数表，非 JSON Schema）等；
+- 插件实现 `tool [标准开关] --command <id> -- <参数...>`：args 进、stdout 单个 JSON、退出码结束（`PLUGIN_CLI.md §2.3`）；
+- 文件输入走 multipart（固定字段 `params` + 文件字段名=参数名），agent-hook 落盘后把路径作为 `--<参数名>` 传给 CLI；
+- 声明 `output_file`/`output_dir` 的工具必须在 stdout JSON 里给出 `output_files` 清单，agent-hook 校验后转下载链接；
+- 工具默认关闭，在「工具管理」面板（本插件主面板）逐个开启；调用（含失败/未启用）落 `<data>/stats/tool@<DAY>.jsonl` 台账。

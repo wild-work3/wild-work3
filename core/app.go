@@ -29,7 +29,7 @@ import (
 	"wild-work3/main/rules"
 )
 
-const coreVersion = "0.9.5"
+const coreVersion = "0.9.6"
 
 // 进程级日志（nil 时静默）。stdout 只允许输出协议消息，日志一律走这里/stderr。
 var (
@@ -128,7 +128,7 @@ func (a *application) init() error {
 	for _, pl := range rt.Plugins() {
 		a.log.Infof("已加载插件: %s v%s slots=%v exe=%s", pl.Met.ID, pl.Met.Version, pl.Met.Slots(), pl.Exe)
 	}
-	// 聚合 manifest 快照落盘（派生缓存，供 /core/tools、gateway 对表；运行时事实仍是内存 Plugin.Met）。
+	// 聚合 manifest 快照落盘（派生缓存，供插件与 gateway 对表；运行时事实仍是内存 Plugin.Met）。
 	if err := rt.WriteManifestSnapshot(); err != nil {
 		a.log.Errorf("写 manifest 快照失败: %v", err)
 	}
@@ -181,7 +181,8 @@ func (a *application) init() error {
 	}
 	a.store, a.led, a.pool, a.rt, a.router = st, led, p, rt, router
 	a.srv = &api.Server{Store: st, Pool: p, RT: rt, Stat: led, Router: router,
-		Ver: map[string]string{"core": coreVersion, "ipc": "1"}, Log: a.log, DataDir: a.dataDir}
+		Ver: map[string]string{"core": coreVersion, "ipc": "1"}, Log: a.log, DataDir: a.dataDir, Listen: a.listenAddr()}
+	rt.SetCoreURL("http://" + a.listenAddr())
 	// W3-73：管理面事件（发起登录/登录成功/账号清理等）必须同时落 core.log，
 	// 否则现场只能看到「账号没保存」而查不到原因。
 	api.SetLogSink(a.log)
@@ -354,32 +355,6 @@ func (a *application) serveIPC() {
 	ipc.Handle("chat.generate", a.handleIPCGenerate)
 	ipc.Handle("systemone.decide", a.handleIPCAbility("systemone.decide", "systemone"))
 	ipc.Handle("images.generate", a.handleIPCAbility("images.generate", "image"))
-	// 插件工具总线（W3-61 技能注入）：gateway 的 /tools/* 经 IPC 调 core（不绕 HTTP 回环）。
-	ipc.Handle("tools.list", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
-		b, _ := json.Marshal(a.srv.ToolsList())
-		return b, nil
-	})
-	ipc.Handle("tools.invoke", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
-		var req struct {
-			PluginID  string          `json:"plugin_id"`
-			ToolID    string          `json:"tool_id"`
-			ChannelID string          `json:"channel_id"`
-			Params    json.RawMessage `json:"params"`
-		}
-		if len(p) > 0 {
-			if err := json.Unmarshal(p, &req); err != nil {
-				return nil, jsonl.Errorf(errkind.BadParams, errkind.ScopeRequest, "参数解析失败: %v", err)
-			}
-		}
-		res, err := a.srv.ToolExec(ctx, req.PluginID, req.ToolID, req.Params, req.ChannelID)
-		if err != nil {
-			if ae, ok := api.AsAbilityErr(err); ok {
-				return nil, jsonl.Errorf(ae.Kind, ae.Scope, "%s", ae.Msg)
-			}
-			return nil, jsonl.Errorf(errkind.Server, errkind.ScopeChannel, "%v", err)
-		}
-		return res, nil
-	})
 	// gateway 内部读 core 运行时状态（默认渠道），走 IPC 而非 HTTP 回环（W3-62 定案 2）。
 	ipc.Handle("state.get", func(ctx context.Context, p jsonl.RawMessage, ev *rpc.EventWriter) (jsonl.RawMessage, *jsonl.ErrObj) {
 		return mustJSON(map[string]any{"default_channel": a.store.Get().DefaultChannel}), nil

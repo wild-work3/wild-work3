@@ -18,6 +18,11 @@ import (
 func (a *App) parseTraceArgs(args []string) ([]string, error) {
 	out := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
+		if args[i] == "--" {
+			// `--` 之后是工具自定义参数（W3-96），原样保留，不在这里拦截 --trace。
+			out = append(out, args[i:]...)
+			break
+		}
 		switch args[i] {
 		case "--trace":
 			if i+1 < len(args) {

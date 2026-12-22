@@ -35,7 +35,7 @@
     <p class="hint">
       每个插件一个入口 <code>GET /tools/&lt;插件&gt;</code>（列出该插件全部已启用工具），
       单个工具详情走 <code>GET /tools/&lt;插件&gt;/&lt;工具&gt;</code>，执行走
-      <code>POST /tools/&lt;插件&gt;/&lt;工具&gt;</code>。
+      <code>POST /tools/&lt;插件&gt;/&lt;工具&gt;</code>（支持 JSON 与 multipart/form-data）。
       工具默认全部关闭，开启后 agent 才能调用。
     </p>
   </div>
@@ -45,7 +45,7 @@
 <section class="card">
   <div class="card-hd">
     <h2>调用汇总</h2>
-    <p class="hint">最近 7 天。只记字节数与摘要，不落参数/结果原文。</p>
+    <p class="hint">最近 7 天。原样记录参数与结果（文件内容不落）。</p>
   </div>
   <div class="kpis" id="kpis"></div>
   <div id="byTool" class="table"></div>

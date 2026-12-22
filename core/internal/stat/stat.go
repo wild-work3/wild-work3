@@ -548,8 +548,8 @@ outer:
 			continue
 		}
 		name := e.Name()
-		// 单文件流水（fail / tool）：一天一个，渠道/插件在行内。
-		for _, kind := range []string{fileFail, fileTool} {
+		// 单文件流水：fail 归 core；tool 台账已归 agent-hook 所有（W3-95），core 不清理。
+		for _, kind := range []string{fileFail} {
 			if day, ok := parseDayFile(kind, name); ok {
 				if day < cutoff {
 					_ = os.Remove(filepath.Join(l.dir, name))

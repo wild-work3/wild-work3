@@ -83,7 +83,7 @@ function toolHtml(t) {
     <div class="t-main">
       <div class="t-id">${esc(t.tool_id)} ${tags}</div>
       <div class="t-desc">${esc(t.description) || '（无描述）'}</div>
-      <div class="t-meta">方法 ${esc(t.method || '—')} · 输出 ${esc(t.output || 'json')} · 超时 ${t.timeout_seconds || 30}s</div>
+      <div class="t-meta">命令 tool --command ${esc(t.tool_id)} · 超时 ${t.timeout_seconds || 30}s${(t.file_inputs && t.file_inputs.length) ? ' · 文件输入：' + esc(t.file_inputs.join(', ')) : ''}${(t.file_outputs && t.file_outputs.length) ? ' · 文件输出：' + esc(t.file_outputs.join(', ')) : ''}</div>
       <div class="t-detail"><div class="dt-body"></div></div>
     </div>
     <div class="t-acts">
@@ -138,7 +138,7 @@ function bindTree() {
       const [plugin_id, tool_id] = el.dataset.key.split('/');
       el.disabled = true;
       try {
-        await api('/core/tools/config', {
+        await api('api/tools/config', {
           method: 'POST',
           body: JSON.stringify({ plugin_id, tool_id, enabled: el.checked }),
         });
@@ -156,7 +156,7 @@ function bindTree() {
       }
     });
   });
-  // 工具详情（原地展开，不发网络：core 的 /core/tools 已带回 params Schema）
+  // 工具详情（原地展开，不发网络：/api/tools 已带回 params Schema）
   box.querySelectorAll('.tool').forEach((row) => {
     const btn = row.querySelector('[data-act="toggle-detail"]');
     if (!btn) return;
@@ -181,7 +181,8 @@ function updateStat() {
   $('#stat').textContent = `${allTools.filter((t) => t.enabled).length}/${allTools.length} 个工具已启用`;
 }
 
-// fillDetail 渲染参数 Schema 与两条调用示例（与 gateway 的 /tools/<p>/<t> 详情同口径）。
+// fillDetail 渲染参数表与调用示例（W3-96：params 为紧凑参数表；examples 由 agent-hook 按
+// 文件参数自动生成，含 multipart few-shot）。
 function fillDetail(row) {
   const body = row.querySelector('.dt-body');
   if (body.dataset.filled === '1') return;
@@ -189,46 +190,39 @@ function fillDetail(row) {
   const t = allTools.find((x) => x.plugin_id === pid && x.tool_id === tid);
   if (!t) return;
   const path = `/tools/${pid}/${tid}`;
-  const schema = t.params ? JSON.stringify(t.params, null, 2) : '（本工具无参数）';
-  const sample = t.params ? JSON.stringify(exampleFrom(t.params), null, 2) : '{}';
-  const host = location.origin;
+  const params = t.params && typeof t.params === 'object' ? t.params : {};
+  const names = Object.keys(params).sort();
+  const paramLines = names.length
+    ? names.map((n) => {
+        const p = params[n] || {};
+        const tags = [p.type || '?', p.required ? '必填' : '可选'];
+        if (p.default !== undefined) tags.push('默认 ' + JSON.stringify(p.default));
+        if (Array.isArray(p.enum) && p.enum.length) tags.push('取值 ' + p.enum.join('|'));
+        return `  --${n}  (${tags.join(', ')})${p.description ? '  ' + p.description : ''}`;
+      }).join('\n')
+    : '  （本工具无参数）';
+  const inv = t.invoke || {};
+  const exs = Array.isArray(inv.examples) ? inv.examples : [];
+  const examplesHtml = exs.map((e) => `
+    <div class="dt-lbl">调用示例（${esc(e.kind)}）</div>
+    <pre>${esc(e.curl || '')}</pre>
+    ${e.note ? `<div class="dt-note">${esc(e.note)}</div>` : ''}`).join('');
+  const cliLine = inv.cli ? `\n  ${inv.cli}` : '';
+  const outFiles = inv.output_files
+    ? `<div class="dt-lbl">输出文件</div><pre>${esc(inv.output_files)}</pre>` : '';
   body.innerHTML = `
-    <div class="dt-lbl">调用方式</div>
-    <pre>POST ${esc(path)}
-Content-Type: application/json
-
-{"params": ${esc(sample)}}</pre>
-    <div class="dt-lbl">curl</div>
-    <pre>curl -sS -X POST "${esc(host + path)}" \\
-  -H "Content-Type: application/json" \\
-  -d '{"params": ${esc(sample)}}'</pre>
-    <div class="dt-lbl">参数 Schema</div>
-    <pre>${esc(schema)}</pre>`;
+    <div class="dt-lbl">HTTP 端点</div>
+    <pre>POST ${esc(path)}${esc(inv.content_type ? '  (' + inv.content_type + ')' : '')}</pre>
+    <div class="dt-lbl">CLI 调用</div>
+    <pre>&lt;plugin&gt; tool --command ${esc(tid)}${esc(cliLine.replace(/^\s*<plugin> tool|^\s*/, ' ').trim() ? '' : ' -- ...')}</pre>${examplesHtml}
+    <div class="dt-lbl">参数表</div>
+    <pre>${esc(paramLines)}</pre>${outFiles}`;
   body.dataset.filled = '1';
-}
-
-// exampleFrom 从 JSON Schema 生成一个最小可调用示例（只填 required，不臆造可选值）。
-// 参数也可能是字符串（旧插件直接给 JSON 文本），那就不生成示例。
-function exampleFrom(schema) {
-  if (!schema || typeof schema !== 'object') return {};
-  const props = schema.properties || {};
-  const req = Array.isArray(schema.required) ? schema.required : [];
-  const out = {};
-  for (const k of req) {
-    const p = props[k] || {};
-    if (Array.isArray(p.enum) && p.enum.length) out[k] = p.enum[0];
-    else if (p.type === 'integer' || p.type === 'number') out[k] = p.minimum != null ? p.minimum : 1;
-    else if (p.type === 'boolean') out[k] = true;
-    else if (p.type === 'array') out[k] = [];
-    else if (p.type === 'object') out[k] = {};
-    else out[k] = '<' + (p.description || k) + '>';
-  }
-  return out;
 }
 
 // ---- 调用台账 ----
 async function loadLog() {
-  const d = await api('/core/tools/log?days=7&limit=50');
+  const d = await api('api/tools/log?days=7&limit=50');
   $('#kpis').innerHTML = [
     ['总调用', d.total || 0],
     ['成功', d.ok || 0],
@@ -287,7 +281,7 @@ async function refresh() {
 }
 
 async function loadTools() {
-  const list = await api('/core/tools');
+  const list = await api('api/tools');
   allTools = Array.isArray(list) ? list : [];
   renderTree();
 }

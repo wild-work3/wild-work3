@@ -1,6 +1,6 @@
 package meta
 
-// Tool 类型与校验的单元测试（W3-66/W3-67：manifest.tools 字段，单一 rpc 形态）。
+// Tool 类型与校验的单元测试（W3-96：manifest.tools 为普通 CLI 工具 + 紧凑参数表）。
 
 import (
 	"encoding/json"
@@ -25,35 +25,35 @@ func TestValidToolID(t *testing.T) {
 }
 
 func TestToolEnablePolicy(t *testing.T) {
-	for _, tc := range []struct {
-		policy string
-		legacy bool
-		want   string
-	}{
-		{"", false, ToolRequiredDefaultOff}, {"", true, ToolRequiredDefaultOn},
-		{ToolRequired, false, ToolRequired}, {ToolRequiredDefaultOn, false, ToolRequiredDefaultOn},
-		{ToolRequiredDefaultOff, true, ToolRequiredDefaultOff},
+	for _, tc := range []struct{ policy, want string }{
+		{"", ToolRequiredDefaultOff},
+		{ToolRequired, ToolRequired},
+		{ToolRequiredDefaultOn, ToolRequiredDefaultOn},
+		{ToolRequiredDefaultOff, ToolRequiredDefaultOff},
 	} {
-		x := Tool{ID: "ab", Description: "d", Method: "m", EnablePolicy: tc.policy, DefaultEnabled: tc.legacy}
+		x := Tool{ID: "ab", Description: "d", EnablePolicy: tc.policy}
 		if err := x.Validate(); err != nil || x.EffectiveEnablePolicy() != tc.want {
-			t.Errorf("%+v: policy=%q err=%v", tc, x.EffectiveEnablePolicy(), err)
+			t.Errorf("policy=%q err=%v got=%q", tc.policy, err, x.EffectiveEnablePolicy())
 		}
 	}
-	x := Tool{ID: "ab", Description: "d", Method: "m", EnablePolicy: "invalid"}
+	x := Tool{ID: "ab", Description: "d", EnablePolicy: "invalid"}
 	if err := x.Validate(); err == nil {
 		t.Fatal("未知策略必须拒绝")
 	}
 }
 
-func tool(id, method, output string) Tool {
-	return Tool{ID: id, Description: "desc", Method: method, Output: output}
-}
+func tool(id string) Tool { return Tool{ID: id, Description: "desc"} }
 
 func TestToolValidate(t *testing.T) {
 	ok := []Tool{
-		tool("query", "knowledge.query", ""),
-		tool("conv-list", "conv.list", "json"),
-		tool("web-query", "web.query", "text"),
+		tool("query"),
+		tool("conv-list"),
+		{ID: "parse", Description: "d", Params: map[string]ToolParam{
+			"config-file": {Type: ToolParamFile, Required: true, Description: "输入文件"},
+			"limit":       {Type: ToolParamInteger, Default: 20},
+			"refs":        {Type: ToolParamFileList},
+			"out-dir":     {Type: ToolParamOutputDir},
+		}},
 	}
 	for _, x := range ok {
 		if err := x.Validate(); err != nil {
@@ -66,16 +66,14 @@ func TestToolValidate(t *testing.T) {
 		t    Tool
 		want string
 	}{
-		{"非法 id", tool("Bad_ID", "m", ""), "id 非法"},
-		{"缺 description", Tool{ID: "query", Method: "m"}, "description"},
-		// 单一形态：method 是必填，没有「某种 kind 才要 method」的分支了
-		{"缺 method", Tool{ID: "query", Description: "d"}, "缺少 method"},
-		{"method 只有空白", Tool{ID: "query", Description: "d", Method: "   "}, "缺少 method"},
-		{"非法 output", tool("qq", "m", "csv"), "output 非法"},
-		// 已删的旧枚举值必须被拒（不是静默忽略）
-		{"output=file 已删", tool("qq", "m", "file"), "output 非法"},
-		{"output=stream 已删", tool("qq", "m", "stream"), "output 非法"},
-		{"负超时", Tool{ID: "qq", Description: "d", Method: "m", TimeoutSeconds: -1}, "不能为负"},
+		{"非法 id", tool("Bad_ID"), "id 非法"},
+		{"缺 description", Tool{ID: "query"}, "description"},
+		{"负超时", Tool{ID: "qq", Description: "d", TimeoutSeconds: -1}, "不能为负"},
+		{"非法参数名", Tool{ID: "qq", Description: "d", Params: map[string]ToolParam{"Bad": {Type: ToolParamString}}}, "参数名"},
+		{"非法参数类型", Tool{ID: "qq", Description: "d", Params: map[string]ToolParam{"x": {Type: "str"}}}, "type 非法"},
+		{"enum 用在整数", Tool{ID: "qq", Description: "d", Params: map[string]ToolParam{"x": {Type: ToolParamInteger, Enum: []string{"a"}}}}, "enum 只能"},
+		{"输出参数 required", Tool{ID: "qq", Description: "d", Params: map[string]ToolParam{"out": {Type: ToolParamOutputFile, Required: true}}}, "不能声明 required"},
+		{"文件参数有默认值", Tool{ID: "qq", Description: "d", Params: map[string]ToolParam{"f": {Type: ToolParamFile, Default: "a.txt"}}}, "不能有 default"},
 	}
 	for _, c := range bad {
 		if err := c.t.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
@@ -84,51 +82,125 @@ func TestToolValidate(t *testing.T) {
 	}
 }
 
-// params 必须能解析成 JSON 对象（Schema 顶层必为 object）。
-func TestToolValidateParams(t *testing.T) {
-	ok := Tool{ID: "qq", Description: "d", Method: "m",
-		Params: json.RawMessage(`{"type":"object","properties":{"limit":{"type":"integer"}}}`)}
-	if err := ok.Validate(); err != nil {
-		t.Errorf("合法 params 应通过: %v", err)
+func TestToolOutputs(t *testing.T) {
+	mk := func(ps map[string]ToolParam) Tool {
+		return Tool{ID: "tt", Description: "d", Params: ps}
 	}
-	notJSON := Tool{ID: "qq", Description: "d", Method: "m", Params: json.RawMessage(`{`)}
-	if err := notJSON.Validate(); err == nil || !strings.Contains(err.Error(), "不是合法 JSON") {
-		t.Errorf("坏 JSON 应报错: %v", err)
+	if err := mk(map[string]ToolParam{"out": {Type: ToolParamOutputFile}}).ValidateOutputs(); err != nil {
+		t.Fatalf("单个 output_file 应通过: %v", err)
 	}
-	notObj := Tool{ID: "qq", Description: "d", Method: "m", Params: json.RawMessage(`[1,2]`)}
-	if err := notObj.Validate(); err == nil || !strings.Contains(err.Error(), "JSON 对象") {
-		t.Errorf("非对象 params 应报错: %v", err)
+	if err := mk(map[string]ToolParam{"a": {Type: ToolParamOutputFile}, "b": {Type: ToolParamOutputFile}}).ValidateOutputs(); err == nil {
+		t.Fatal("两个 output_file 应拒绝")
+	}
+	if err := mk(map[string]ToolParam{"d": {Type: ToolParamOutputDir}, "e": {Type: ToolParamOutputDir}}).ValidateOutputs(); err == nil {
+		t.Fatal("两个 output_dir 应拒绝")
+	}
+	if err := mk(map[string]ToolParam{"f": {Type: ToolParamOutputFile}, "d": {Type: ToolParamOutputDir}}).ValidateOutputs(); err == nil {
+		t.Fatal("output_file 与 output_dir 并存应拒绝")
 	}
 }
 
-// Manifest 序列化：tools 字段能带上且 omitempty 生效；**不再出现 exec 子对象**。
+// Manifest 序列化：params 为扁平参数表（不是 JSON Schema）；旧字段 method/output/default_enabled 不出现。
 func TestManifestToolsJSON(t *testing.T) {
 	var m Manifest
 	b, _ := json.Marshal(m)
 	if strings.Contains(string(b), "tools") {
 		t.Errorf("空 tools 不该出现: %s", b)
 	}
-	m.Tools = []Tool{{ID: "query", Description: "d", Method: "accounts.list"}}
+	m.Tools = []Tool{{ID: "query", Description: "d", Params: map[string]ToolParam{"q": {Type: ToolParamString, Required: true}}}}
 	b, _ = json.Marshal(m)
 	s := string(b)
-	if !strings.Contains(s, `"tools"`) || !strings.Contains(s, `"query"`) {
-		t.Errorf("tools 应序列化: %s", s)
+	for _, want := range []string{`"tools"`, `"query"`, `"params"`, `"required":true`, `"type":"string"`} {
+		if !strings.Contains(s, want) {
+			t.Errorf("缺少 %s: %s", want, s)
+		}
 	}
-	if !strings.Contains(s, `"method":"accounts.list"`) {
-		t.Errorf("method 应在顶层: %s", s)
-	}
-	if strings.Contains(s, `"exec"`) {
-		t.Errorf("旧 exec 子对象不该再出现: %s", s)
+	for _, bad := range []string{`"method"`, `"output"`, `"default_enabled"`, `"properties"`} {
+		if strings.Contains(s, bad) {
+			t.Errorf("旧字段 %s 不该出现: %s", bad, s)
+		}
 	}
 }
 
-// 旧写法（只有 exec、没有顶层 method）必须被判不合法——不做静默兼容（W3-37 定案 4）。
-func TestToolOldShapeRejected(t *testing.T) {
-	var t1 Tool
-	if err := json.Unmarshal([]byte(`{"id":"x1","description":"d","exec":{"kind":"rpc","method":"accounts.list"}}`), &t1); err != nil {
+func TestToolJSONSchema(t *testing.T) {
+	tl := Tool{ID: "parse", Description: "d", Params: map[string]ToolParam{
+		"config-file": {Type: ToolParamFile, Required: true},
+		"limit":       {Type: ToolParamInteger, Default: 20},
+		"refs":        {Type: ToolParamFileList},
+		"out":         {Type: ToolParamOutputFile},
+	}}
+	var got map[string]any
+	if err := json.Unmarshal(tl.JSONSchema(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if err := t1.Validate(); err == nil || !strings.Contains(err.Error(), "缺少 method") {
-		t.Errorf("旧 exec 形状应被判缺 method，实际 %v", err)
+	props := got["properties"].(map[string]any)
+	if _, ok := props["out"]; ok {
+		t.Error("输出参数不应出现在 LLM Schema")
+	}
+	if props["config-file"].(map[string]any)["type"] != "string" {
+		t.Errorf("file 应按 string 暴露: %v", props)
+	}
+	if len(got["required"].([]any)) != 1 || got["required"].([]any)[0] != "config-file" {
+		t.Errorf("required 不对: %v", got["required"])
+	}
+}
+
+func TestParseToolArgs(t *testing.T) {
+	pt := map[string]ToolParam{
+		"text":    {Type: ToolParamString, Required: true},
+		"limit":   {Type: ToolParamInteger, Default: 20},
+		"verbose": {Type: ToolParamBoolean},
+		"tags":    {Type: ToolParamStringList},
+		"meta":    {Type: ToolParamJSON},
+		"src":     {Type: ToolParamFile},
+	}
+	got, err := ParseToolArgs(pt, []string{"--text", "hi", "--verbose", "--tags", "a", "--tags", "b",
+		"--meta", `{"k":1}`, "--src", "/tmp/a.txt", "--limit=5"})
+	if err != nil {
+		t.Fatalf("解析失败: %v", err)
+	}
+	if got["text"] != "hi" || got["verbose"] != true || got["limit"].(int64) != 5 || got["src"] != "/tmp/a.txt" {
+		t.Fatalf("解析结果不对: %+v", got)
+	}
+	if tags, _ := got["tags"].([]string); len(tags) != 2 || tags[0] != "a" || tags[1] != "b" {
+		t.Fatalf("重复开关应保序累积: %v", got["tags"])
+	}
+	if got["meta"].(map[string]any)["k"] != float64(1) {
+		t.Fatalf("json 参数不对: %v", got["meta"])
+	}
+	// 布尔 false
+	got, _ = ParseToolArgs(map[string]ToolParam{"b": {Type: ToolParamBoolean}}, []string{"--b=false"})
+	if got["b"] != false {
+		t.Fatalf("--b=false 应为 false: %v", got["b"])
+	}
+	// default 补缺
+	got, _ = ParseToolArgs(map[string]ToolParam{"limit": {Type: ToolParamInteger, Default: 20}}, nil)
+	if got["limit"] != 20 {
+		t.Fatalf("default 未补: %v", got)
+	}
+	// 错误：未知参数 / 缺必填 / 缺值 / 类型错
+	for _, args := range [][]string{
+		{"--nope", "1"},
+		{},
+		{"--text"},
+		{"--text", "a", "--limit", "abc"},
+		{"--text", "a", "--meta", "{"},
+	} {
+		if _, err := ParseToolArgs(pt, args); err == nil {
+			t.Errorf("应报错: %v", args)
+		}
+	}
+}
+
+func TestRenderToolHelp(t *testing.T) {
+	tl := Tool{ID: "parse", Description: "解析文档", Params: map[string]ToolParam{
+		"config-file": {Type: ToolParamFile, Required: true, Description: "配置文件"},
+		"format":      {Type: ToolParamString, Enum: []string{"md", "txt"}, Default: "md"},
+	}}
+	h := RenderToolHelp(tl, "x.exe")
+	for _, want := range []string{"--command parse", "配置文件", "file", "必填", "md|txt"} {
+		if !strings.Contains(h, want) {
+			t.Errorf("手册缺少 %q:\n%s", want, h)
+		}
 	}
 }

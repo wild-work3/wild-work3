@@ -69,5 +69,22 @@ $('#save').addEventListener('click', async () => {
   } catch (err) { status('规则保存/重载失败：' + err.message); }
   finally { $('#save').disabled = false; }
 });
+async function refreshStorage() {
+  const el = $('#storageInfo');
+  try {
+    const d = await api('api/tools/storage');
+    el.textContent = `目录：${d.path} ｜ 文件 ${d.files} 个 ｜ 占用 ${(d.bytes/1024/1024).toFixed(2)} MB ｜ 超过1天 ${d.old_files} 个 / ${(d.old_bytes/1024/1024).toFixed(2)} MB`;
+  } catch (e) { el.textContent = '读取失败：' + e.message; }
+}
+$('#storageRefresh').addEventListener('click', refreshStorage);
+$('#storageClean').addEventListener('click', async () => {
+  if (!confirm('确认清理超过 1 天的工具文件？')) return;
+  try {
+    const d = await api('api/tools/storage/clean', { method: 'POST' });
+    status(`已清理 ${d.removed} 个文件，释放 ${(d.bytes/1024/1024).toFixed(2)} MB`);
+    refreshStorage();
+  } catch (e) { status('清理失败：' + e.message); }
+});
 $('#refresh').addEventListener('click', refresh);
 refresh();
+refreshStorage();

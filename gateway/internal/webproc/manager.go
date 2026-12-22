@@ -33,11 +33,12 @@ const DefaultTTL = 10 * time.Minute
 
 // Plugin 一个已发现插件的 Web 启动快照（来自 core 的受限运行时快照）。
 type Plugin struct {
-	ID      string
-	Version string
-	UI      *meta.UI
-	Exe     string   // 可执行文件绝对路径
-	Args    []string // entry.json 的 args 前缀（单 exe 插件为空）
+	ID         string
+	Version    string
+	UI         *meta.UI
+	HTTPRoutes []meta.HTTPRoute // 通用 HTTP 路由声明（W3-95）
+	Exe        string           // 可执行文件绝对路径
+	Args       []string         // entry.json 的 args 前缀（单 exe 插件为空）
 	// Env 是 core 下发的额外环境变量（目前只有代理，W3-80）。
 	// serve 进程拉上游（会话列表/历史）必须走与对话相同的出口，
 	// 而它只拿到 --data/--listen，拿不到 core 的代理配置。
@@ -46,6 +47,11 @@ type Plugin struct {
 
 // HasUI 报告是否声明了任意 UI slot。
 func (p Plugin) HasUI() bool { return p.UI.HasAny() }
+
+// HasServe 报告是否需要 gateway 按需拉起 serve（声明了 UI 或 HTTP 路由）。
+func (p Plugin) HasServe() bool {
+	return (p.UI != nil && p.UI.HasAny()) || len(p.HTTPRoutes) > 0
+}
 
 // State serve 进程状态。
 type State string
@@ -123,7 +129,7 @@ func (m *Manager) SetTTL(d time.Duration) {
 func (m *Manager) Sync(plugins []Plugin) {
 	byID := map[string]Plugin{}
 	for _, p := range plugins {
-		if p.HasUI() {
+		if p.HasServe() {
 			byID[p.ID] = p
 		}
 	}

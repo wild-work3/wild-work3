@@ -16,9 +16,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"wild-work3/main/agent-hook/internal/guard"
+	"wild-work3/main/agent-hook/internal/tools"
+	"wild-work3/main/protocol/chat"
 	"wild-work3/main/protocol/cli"
 	"wild-work3/main/protocol/errkind"
 	"wild-work3/main/protocol/jsonl"
@@ -39,7 +42,7 @@ func Manifest() meta.Manifest {
 	return meta.Manifest{
 		ID:      PluginID,
 		Name:    "Agent 拦截器（死循环守卫 + 工具管理）",
-		Version: "0.9.5",
+		Version: "0.9.6",
 		Protocol: meta.ProtocolRng{
 			Min: 1,
 			Max: 1,
@@ -51,7 +54,12 @@ func Manifest() meta.Manifest {
 		},
 		Capabilities: meta.Capabilities{
 			Control:      []string{"config.schema", "config.get", "ping", "health.check"},
-			Conversation: []string{"hook.stream"},
+			Conversation: []string{"hook.stream", "request.prepare"},
+		},
+		// 通用 HTTP 路由（W3-95）：工具 API 与文件下载由 gateway 原路径反代到本插件 serve。
+		HTTPRoutes: []meta.HTTPRoute{
+			{Prefix: "/tools", Auth: "none"},
+			{Prefix: "/tool_downloads", Auth: "none"},
 		},
 		Icon:        "hook",
 		Color:       "#faad14",
@@ -158,7 +166,9 @@ func parseConfig(p jsonl.RawMessage) (Config, jsonl.RawMessage) {
 var Log *cli.Logger
 
 // Daemon 是本插件的方法表宿主。
-type Daemon struct{}
+type Daemon struct {
+	DataDir string // 插件数据根（--data），request.prepare 读工具开关用
+}
 
 // New 构造插件实例。
 func New() *Daemon { return &Daemon{} }
@@ -178,7 +188,25 @@ func (d *Daemon) Registry() *plugin.Registry {
 		return raw, nil
 	})
 	r.HandleDuplex("hook.stream", d.Stream)
+	r.Handle("request.prepare", d.Prepare)
 	return r
+}
+
+// Prepare 是 request.prepare 的实现（W3-95）：把已启用的工具声明注入请求 tools[]。
+// 只追加（按 name 去重，幂等）；失败不阻断请求（工具注入是增强能力）。
+func (d *Daemon) Prepare(ctx context.Context, p jsonl.RawMessage) (jsonl.RawMessage, *jsonl.ErrObj) {
+	var env struct {
+		Request *chat.GenerateRequest `json:"request"`
+		Config  map[string]any        `json:"config"`
+	}
+	if len(p) > 0 {
+		_ = json.Unmarshal(p, &env)
+	}
+	if env.Request == nil {
+		return mustJSON(map[string]any{"request": nil}), nil
+	}
+	tools.PrepareInject(env.Request, d.DataDir, os.Getenv("WW3_CORE_URL"))
+	return mustJSON(map[string]any{"request": env.Request}), nil
 }
 
 // Stream 是 hook.stream 的实现：把上游事件逐条过一遍守卫，原样转发；
